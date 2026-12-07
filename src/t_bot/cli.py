@@ -37,23 +37,31 @@ async def doctor(settings: Settings) -> int:
     from t_bot.ollama import Ollama
     from t_bot.sandbox import Sandbox
 
+    configured = bool(settings.telegram_bot_token.get_secret_value())
+    print(
+        "Telegram config:", "set (getMe перевіряється під час запуску)" if configured else "missing"
+    )
+    if configured and not settings.allowed_user_ids:
+        print("Увага: порожній ALLOWED_USER_IDS дозволяє всім доступ, включно з адмініструванням.")
+
+    isolated = await Sandbox(settings).ready()
+    print("OS sandbox:", "OK" if isolated else "UNAVAILABLE (extensions disabled)")
+
     ollama = Ollama(settings.ollama_base_url, settings.model_timeout_seconds)
     try:
-        models = await ollama.models()
-        print("Ollama: OK; models:", ", ".join(models))
-        await ollama.require_model(settings.default_model)
-        print("Default model: OK")
-        isolated = await Sandbox(settings).ready()
-        print("OS sandbox:", "OK" if isolated else "UNAVAILABLE (extensions disabled)")
-        print(
-            "Telegram config:",
-            "set" if settings.telegram_bot_token.get_secret_value() else "missing",
-        )
         try:
-            settings.require_telegram()
-            configured = True
+            models = await ollama.models()
         except BotError:
-            configured = False
+            print("Ollama: UNAVAILABLE")
+            print("Default model: не перевірено")
+            return 1
+        print("Ollama: OK; models:", ", ".join(models))
+        try:
+            await ollama.require_model(settings.default_model)
+        except BotError as exc:
+            print("Default model:", exc)
+            return 1
+        print("Default model: OK")
         return 0 if isolated and configured else 1
     finally:
         await ollama.close()

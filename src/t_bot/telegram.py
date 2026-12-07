@@ -1,9 +1,17 @@
 import asyncio
 import json
 import logging
+from time import monotonic
 
 from telegram import Bot, InputFile, Message, Update
-from telegram.error import BadRequest, NetworkError, RetryAfter, TelegramError
+from telegram.error import (
+    BadRequest,
+    ChatMigrated,
+    Forbidden,
+    NetworkError,
+    RetryAfter,
+    TelegramError,
+)
 from telegram.ext import Application, ContextTypes, MessageHandler, filters
 
 from t_bot.config import Settings
@@ -87,6 +95,7 @@ class TelegramAdapter:
         self.application.add_error_handler(self.on_error)
         self.sender: asyncio.Task | None = None
         self.sending = True
+        self._outbox_resume_at = 0.0
         self.screen_capture = ScreenCapture(
             settings.screenshot_timeout_seconds,
             settings.screenshot_max_bytes,
@@ -172,9 +181,14 @@ class TelegramAdapter:
         if not update.effective_user or not update.effective_chat or not update.effective_message:
             return
         user_id, chat_id = update.effective_user.id, update.effective_chat.id
+        text = update.effective_message.text or ""
+        command_text = text.lstrip()
+        if command_text.startswith("/"):
+            target = command_text.split(maxsplit=1)[0].partition("@")[2]
+            if target and target.casefold() != context.bot.username.casefold():
+                return
         try:
             self.settings.authorize(user_id)
-            text = update.effective_message.text or ""
             screen_request = is_screenshot_request(text)
             time_request = is_time_request(text)
             help_request = normalize_request(text) in {"допомога", "help"} or (
@@ -182,10 +196,6 @@ class TelegramAdapter:
                 and text.split()[0].split("@")[0].casefold() in {"/help", "/start"}
             )
             if screen_request or time_request or help_request:
-                if text.lstrip().startswith("/"):
-                    target = text.split()[0].partition("@")[2]
-                    if target and target.casefold() != context.bot.username.casefold():
-                        return
                 if self.store.claim_update(update.update_id):
                     if help_request:
                         self.store.notify(chat_id, await self.command("/help", user_id, chat_id))
@@ -194,12 +204,12 @@ class TelegramAdapter:
                     else:
                         await self.send_screenshot(user_id, chat_id)
                 return
-            if not text.startswith("/"):
+            if not command_text.startswith("/"):
                 self.jobs.submit(update.update_id, user_id, chat_id, text)
                 return
             if not self.store.claim_update(update.update_id):
                 return
-            response = await self.command(text, user_id, chat_id)
+            response = await self.command(command_text, user_id, chat_id)
             self.store.notify(chat_id, response)
         except (BotError, ValueError) as exc:
             message = str(exc) if isinstance(exc, BotError) else "Некоректні аргументи. /help"
@@ -310,20 +320,38 @@ class TelegramAdapter:
         logger.error("telegram.handler_failed", extra={"error_type": type(context.error).__name__})
 
     async def flush(self) -> None:
+        if monotonic() < self._outbox_resume_at:
+            return
         for message in self.store.pending_messages():
+            parts = chunks(message["text"])
             try:
-                await send_text(self.application.bot, message["chat_id"], message["text"])
-                self.store.mark_sent(message["id"])
+                for index in range(message["next_part"], len(parts)):
+                    await self.application.bot.send_message(
+                        chat_id=message["chat_id"], text=parts[index]
+                    )
+                    self.store.record_outbox_progress(
+                        message["id"], index + 1, complete=index + 1 == len(parts)
+                    )
             except RetryAfter as exc:
                 seconds = exc.retry_after
                 delay = seconds.total_seconds() if hasattr(seconds, "total_seconds") else seconds
-                await asyncio.sleep(min(float(delay), 30))
-                break
+                self._outbox_resume_at = monotonic() + float(delay)
+                return
+            except (BadRequest, Forbidden, ChatMigrated) as exc:
+                # BadRequest inherits NetworkError but is a definite rejection, not transport loss.
+                error_type = type(exc).__name__
+                self.store.mark_outbox_failed(message["id"], error_type)
+                logger.warning(
+                    "telegram.message_undeliverable",
+                    extra={"outbox_id": message["id"], "error_type": error_type},
+                )
             except NetworkError:
-                break  # Keep messages in the durable outbox for a later delivery attempt.
-            except TelegramError:
-                self.store.mark_sent(message["id"])
-                logger.warning("telegram.message_undeliverable")
+                # Only the in-flight part has an uncertain delivery outcome.
+                return
+            except TelegramError as exc:
+                self._outbox_resume_at = monotonic() + 5
+                logger.warning("telegram.delivery_failed", extra={"error_type": type(exc).__name__})
+                return
 
     async def deliver(self) -> None:
         while self.sending:

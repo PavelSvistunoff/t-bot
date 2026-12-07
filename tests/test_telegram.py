@@ -2,9 +2,11 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
+from telegram.error import BadRequest, NetworkError, RetryAfter
 
 from t_bot.errors import BotError
 from t_bot.jobs import Jobs
+from t_bot.store import Store
 from t_bot.telegram import TelegramAdapter, chunks
 
 
@@ -67,3 +69,101 @@ async def test_open_access_accepts_messages_and_reports_actual_errors(settings, 
     await adapter.handle(update, context)
     assert store.pending_messages()[-1]["text"] == "/cancel TASK_ID"
     context.bot.send_message.assert_not_awaited()
+
+
+@pytest.fixture
+def outbox_adapter(settings, store, components):
+    runtime, extensions, _, control = components
+    jobs = Jobs(settings, store, runtime)
+    adapter = TelegramAdapter(settings, store, runtime.ollama, extensions, jobs, control)
+    adapter.application = SimpleNamespace(bot=SimpleNamespace(send_message=AsyncMock()))
+    return adapter
+
+
+@pytest.mark.parametrize("user_id", [1, 99])
+async def test_other_bot_command_is_ignored_before_authorization(outbox_adapter, store, user_id):
+    context = SimpleNamespace(bot=SimpleNamespace(username="MyBot", send_message=AsyncMock()))
+    update = SimpleNamespace(
+        effective_user=SimpleNamespace(id=user_id),
+        effective_chat=SimpleNamespace(id=-50),
+        effective_message=SimpleNamespace(text="/status@OtherBot"),
+        update_id=300,
+    )
+    await outbox_adapter.handle(update, context)
+    assert store.pending_messages() == []
+    assert store.claim_update(update.update_id)
+    context.bot.send_message.assert_not_awaited()
+
+
+async def test_own_addressed_command_and_duplicate_update(outbox_adapter, store):
+    context = SimpleNamespace(bot=SimpleNamespace(username="MyBot"))
+    update = SimpleNamespace(
+        effective_user=SimpleNamespace(id=1),
+        effective_chat=SimpleNamespace(id=-50),
+        effective_message=SimpleNamespace(text="  /new@mYbOT"),
+        update_id=301,
+    )
+    await outbox_adapter.handle(update, context)
+    await outbox_adapter.handle(update, context)
+    assert store.get("session_generation:1:-50") == 1
+    assert len(store.pending_messages()) == 1
+    assert outbox_adapter.jobs.queue.empty()
+
+
+async def test_long_reply_resumes_after_reopening_store(outbox_adapter, store):
+    text = "а" * 3500 + "б" * 3500 + "✅"
+    store.notify(5, text)
+    send = outbox_adapter.application.bot.send_message
+    send.side_effect = [None, NetworkError("temporary")]
+    await outbox_adapter.flush()
+    assert store.pending_messages()[0]["next_part"] == 1
+
+    reopened = Store(store.path)
+    original_store = outbox_adapter.store
+    outbox_adapter.store = reopened
+    send.reset_mock(side_effect=True)
+    try:
+        await outbox_adapter.flush()
+        assert [call.kwargs["text"] for call in send.await_args_list] == chunks(text)[1:]
+        assert reopened.pending_messages() == []
+    finally:
+        outbox_adapter.store = original_store
+        reopened.close()
+
+
+async def test_rate_limit_honors_full_delay_and_preserves_chunk_cursor(
+    outbox_adapter, store, monkeypatch
+):
+    now = 100.0
+
+    def clock():
+        return now
+
+    monkeypatch.setattr("t_bot.telegram.monotonic", clock)
+    store.notify(5, "а" * 3500 + "далі")
+    send = outbox_adapter.application.bot.send_message
+    send.side_effect = [None, RetryAfter(45), None]
+    await outbox_adapter.flush()
+    assert store.pending_messages()[0]["next_part"] == 1
+    now = 144.9
+    await outbox_adapter.flush()
+    assert send.await_count == 2
+    now = 145.0
+    await outbox_adapter.flush()
+    assert [call.kwargs["text"] for call in send.await_args_list] == ["а" * 3500, "далі", "далі"]
+    assert store.pending_messages() == []
+
+
+async def test_definite_rejection_does_not_block_next_reply(outbox_adapter, store):
+    store.notify(5, "не доставлено")
+    store.notify(6, "наступна відповідь")
+    ids = [message["id"] for message in store.pending_messages()]
+    send = outbox_adapter.application.bot.send_message
+    send.side_effect = [BadRequest("chat not found"), None]
+    await outbox_adapter.flush()
+    assert [call.kwargs["chat_id"] for call in send.await_args_list] == [5, 6]
+    assert store.pending_messages() == []
+    rows = store.connection.execute(
+        "SELECT id,sent,delivery_error FROM outbox ORDER BY id"
+    ).fetchall()
+    assert [tuple(row) for row in rows] == [(ids[0], 0, "BadRequest"), (ids[1], 1, None)]

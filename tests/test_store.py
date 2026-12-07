@@ -94,3 +94,33 @@ def test_dependencies_from_dotenv_and_explicit_list(tmp_path, monkeypatch):
     assert Settings(_env_file=dotenv).allowed_dependencies == set()
     dotenv.write_text('ALLOWED_DEPENDENCIES=["six==1.17.0"]\n')
     assert Settings(_env_file=dotenv).allowed_dependencies == {"six==1.17.0"}
+
+
+def test_migrate_legacy_outbox_without_losing_pending_records(tmp_path):
+    import sqlite3
+
+    from t_bot.store import Store
+
+    path = tmp_path / "legacy.sqlite3"
+    with sqlite3.connect(path) as db:
+        db.executescript("""
+            CREATE TABLE outbox (
+                id INTEGER PRIMARY KEY AUTOINCREMENT, chat_id INTEGER NOT NULL,
+                text TEXT NOT NULL, sent INTEGER NOT NULL DEFAULT 0
+            );
+            INSERT INTO outbox(chat_id,text,sent) VALUES (1,'sent',1),(2,'pending',0);
+        """)
+    state = Store(path)
+    try:
+        assert state.pending_messages() == [
+            {
+                "id": 2,
+                "chat_id": 2,
+                "text": "pending",
+                "sent": 0,
+                "next_part": 0,
+                "delivery_error": None,
+            }
+        ]
+    finally:
+        state.close()

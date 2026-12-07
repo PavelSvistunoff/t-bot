@@ -26,7 +26,8 @@ class Store:
             CREATE TABLE IF NOT EXISTS updates(id INTEGER PRIMARY KEY);
             CREATE TABLE IF NOT EXISTS outbox(
                 id INTEGER PRIMARY KEY AUTOINCREMENT, chat_id INTEGER NOT NULL,
-                text TEXT NOT NULL, sent INTEGER NOT NULL DEFAULT 0);
+                text TEXT NOT NULL, sent INTEGER NOT NULL DEFAULT 0,
+                next_part INTEGER NOT NULL DEFAULT 0, delivery_error TEXT);
             CREATE TABLE IF NOT EXISTS audit(
                 id INTEGER PRIMARY KEY, created REAL NOT NULL, user_id INTEGER NOT NULL,
                 action TEXT NOT NULL, details TEXT NOT NULL);
@@ -37,6 +38,15 @@ class Store:
             CREATE UNIQUE INDEX IF NOT EXISTS one_active_extension
                 ON extensions(id) WHERE active=1;
         """)
+        self._migrate_outbox()
+
+    def _migrate_outbox(self) -> None:
+        with self.transaction() as db:
+            columns = {row["name"] for row in db.execute("PRAGMA table_info(outbox)")}
+            if "next_part" not in columns:
+                db.execute("ALTER TABLE outbox ADD COLUMN next_part INTEGER NOT NULL DEFAULT 0")
+            if "delivery_error" not in columns:
+                db.execute("ALTER TABLE outbox ADD COLUMN delivery_error TEXT")
 
     @contextmanager
     def transaction(self) -> Iterator[sqlite3.Connection]:
@@ -135,13 +145,20 @@ class Store:
         return [
             dict(row)
             for row in self.connection.execute(
-                "SELECT * FROM outbox WHERE sent=0 ORDER BY id LIMIT 20"
+                "SELECT * FROM outbox WHERE sent=0 AND delivery_error IS NULL ORDER BY id LIMIT 20"
             )
         ]
 
-    def mark_sent(self, message_id: int) -> None:
+    def record_outbox_progress(self, message_id: int, next_part: int, *, complete: bool) -> None:
         with self.transaction() as db:
-            db.execute("UPDATE outbox SET sent=1 WHERE id=?", (message_id,))
+            db.execute(
+                "UPDATE outbox SET next_part=?, sent=? WHERE id=?",
+                (next_part, int(complete), message_id),
+            )
+
+    def mark_outbox_failed(self, message_id: int, error_type: str) -> None:
+        with self.transaction() as db:
+            db.execute("UPDATE outbox SET delivery_error=? WHERE id=?", (error_type, message_id))
 
     def audit(self, user_id: int, action: str, details: str) -> None:
         with self.transaction() as db:
