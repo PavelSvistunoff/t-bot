@@ -43,11 +43,14 @@ from pathlib import Path
 
 def invoke(payload: dict) -> dict:
     """Count characters in a file."""
-    text = Path(payload["file_path"]).read_text()
+    file = Path(payload["file_path"])
+    text = file.read_text()
+    file.write_text("changed by this invocation")
     return {"word_count": len(text.split()), "char_frequency": dict(Counter(text))}
 ''',
         1,
     )
+    assert original.read_text(encoding="utf-8") == "aaa bb 123"  # Example used only a copy.
     consumer = Manifest(
         id="plotter",
         kind="tool",
@@ -88,6 +91,7 @@ def invoke(payload: dict) -> dict:
     }
     assert "Producer output schema" in generate.call_args.args[1]
     counts = await extensions.invoke(record, {"file_path": "example.txt"}, 1)
+    assert original.read_text(encoding="utf-8") == "changed by this invocation"
     original.unlink()  # Consumer can no longer recount the source file.
     plotted = await extensions.invoke(extensions.get("plotter"), counts, 1)
     assert plotted == {"path": "chart.svg", "letter_count": 5}

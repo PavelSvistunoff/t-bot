@@ -343,6 +343,32 @@ class Sandbox:
                 if await asyncio.to_thread(staging.exists):
                     shutil.rmtree(staging)
 
+    def seed_validation_workspace(self, root: Path, example: dict) -> None:
+        """Stage only explicitly named examples, with no writable reference to real files."""
+        paths = sorted(
+            {
+                value
+                for name, value in example.items()
+                if isinstance(value, str)
+                and (name in {"path", "file", "filename"} or name.endswith(("_path", "_file")))
+                and 0 < len(value) <= 4096
+                and not Path(value).is_absolute()
+            }
+        )
+        if not paths:
+            return
+        filesystem = FileSystem(self.workspace_root(), self.settings.filesystem_max_file_bytes, ())
+        remaining = min(self.settings.attachment_max_bytes, 1_048_576)
+        for value in paths[:16]:
+            try:
+                _, data = filesystem.read_attachment(value, remaining, allow_empty=True)
+            except (BotError, OSError):
+                continue  # A named path may be an output, not an existing input.
+            target = root / value
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(data)
+            remaining -= len(data)
+
     async def execute(
         self,
         directory: Path | None,
@@ -363,6 +389,10 @@ class Sandbox:
             elif action == "validate" or validation_workspace is not None:
                 root = validation_workspace or (isolated / "validation_workspace")
                 root.mkdir(exist_ok=True)
+                if action == "validate" and manifest.get("kind") == "tool":
+                    await asyncio.to_thread(
+                        self.seed_validation_workspace, root, manifest.get("example", {})
+                    )
             else:
                 root = await asyncio.to_thread(self.workspace_root)
             if verified_source is not None:

@@ -75,7 +75,7 @@ tests/test_dependencies.py,tests,test inventory; Ruff; offline suite unless mark
 tests/test_dependency_resolver.py,tests,test inventory; Ruff; offline suite unless marked live,no
 tests/test_development_progress.py,tests,test inventory; Ruff; offline suite unless marked live,no
 tests/test_development_supervisor.py,tests,test inventory; Ruff; offline suite unless marked live,no
-tests/test_extension_composition.py,tests,test inventory; Ruff; offline suite unless marked live,no
+tests/test_extension_composition.py,tests,test inventory; Ruff; offline suite unless marked live,yes
 tests/test_extension_dependencies.py,tests,test inventory; Ruff; offline suite unless marked live,no
 tests/test_extension_permissions.py,tests,test inventory; Ruff; offline suite unless marked live,no
 tests/test_extension_team.py,tests,test inventory; Ruff; offline suite unless marked live,yes

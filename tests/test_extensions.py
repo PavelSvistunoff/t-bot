@@ -135,3 +135,27 @@ def invoke(payload: dict) -> dict:
     assert not (settings.filesystem_root / "sample.txt").exists()
     assert await extensions.invoke(record, {"text": "confirmed invocation"}, 1) == {"written": True}
     assert (settings.filesystem_root / "sample.txt").read_text() == "confirmed invocation"
+
+
+def test_validation_copies_only_named_workspace_inputs(components, settings, tmp_path):
+    _, _, sandbox, _ = components
+    settings.filesystem_root.mkdir()
+    (settings.filesystem_root / "input.txt").write_text("fixture")
+    (settings.filesystem_root / "empty.txt").touch()
+    (settings.filesystem_root / ".env").write_text("private")
+    (settings.filesystem_root / "other.txt").write_text("not an input")
+    temporary = tmp_path / "validation"
+    temporary.mkdir()
+    sandbox.seed_validation_workspace(
+        temporary,
+        {
+            "file_path": "input.txt",
+            "empty_file": "empty.txt",
+            "private_path": ".env",
+            "label": "other.txt",
+        },
+    )
+    assert sorted(item.name for item in temporary.iterdir()) == ["empty.txt", "input.txt"]
+    assert (temporary / "empty.txt").read_bytes() == b""
+    (temporary / "input.txt").write_text("new")
+    assert (settings.filesystem_root / "input.txt").read_text() == "fixture"

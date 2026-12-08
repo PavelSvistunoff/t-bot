@@ -164,7 +164,9 @@ class FileSystem:
             "truncated": offset + limit < len(content),
         }
 
-    def read_attachment(self, path: str, max_bytes: int) -> tuple[str, bytes]:
+    def read_attachment(
+        self, path: str, max_bytes: int, *, allow_empty: bool = False
+    ) -> tuple[str, bytes]:
         """Read a bounded regular binary file without following links or exposing internals."""
         parts = self._parts(path)
         if not parts:
@@ -180,7 +182,7 @@ class FileSystem:
                 if info.st_size > max_bytes:
                     raise BotError("Файл перевищує ATTACHMENT_MAX_BYTES.")
                 data = handle.read(max_bytes + 1)
-        if not data:
+        if not data and not allow_empty:
             raise BotError("Не можна надіслати порожній файл.")
         if len(data) > max_bytes:
             raise BotError("Файл перевищує ATTACHMENT_MAX_BYTES.")
