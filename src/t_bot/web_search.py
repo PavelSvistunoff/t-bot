@@ -32,30 +32,39 @@ class WebSearch:
             )
         except DDGSException:
             results = []
-        if not results:
-            results = self._bing_rss(query)
+        normalized = self._normalize(results, max_results)
+        if not normalized:
+            normalized = self._normalize(self._bing_rss(query), max_results)
             provider = "bing_rss"
         return {
             "query": query,
-            "results": self._normalize(results, max_results),
+            "results": normalized,
             "provider": provider,
         }
 
     def _bing_rss(self, query: str) -> list[dict]:
         try:
-            with httpx.Client(timeout=self.timeout_seconds, trust_env=False) as client:
+            with httpx.Client(
+                timeout=self.timeout_seconds,
+                trust_env=False,
+                headers={"Accept-Encoding": "identity"},
+            ) as client:
                 with client.stream(
                     "GET", "https://www.bing.com/search", params={"q": query, "format": "rss"}
                 ) as response:
                     response.raise_for_status()
+                    if response.headers.get("content-encoding", "identity").lower() != "identity":
+                        raise BotError("Пошуковий сервіс повернув стиснуту відповідь.")
                     body = bytearray()
-                    for chunk in response.iter_bytes():
-                        body.extend(chunk)
-                        if len(body) > 262144:
+                    for chunk in response.iter_bytes(chunk_size=8192):
+                        if len(body) + len(chunk) > 262144:
                             raise BotError("Web-пошук повернув завелику відповідь.")
-            if b"<!DOCTYPE" in body.upper() or b"<!ENTITY" in body.upper():
+                        body.extend(chunk)
+            content = body.decode("utf-8-sig")
+            uppercase = content.upper()
+            if "\x00" in content or "<!DOCTYPE" in uppercase or "<!ENTITY" in uppercase:
                 raise BotError("Пошуковий сервіс повернув непідтримуваний XML.")
-            feed = ElementTree.fromstring(body)
+            feed = ElementTree.fromstring(content)
             if feed.tag != "rss":
                 raise BotError("Пошуковий сервіс повернув неочікуваний формат.")
             return [
@@ -66,7 +75,7 @@ class WebSearch:
                 }
                 for item in feed.findall("./channel/item")
             ]
-        except (httpx.HTTPError, ElementTree.ParseError) as exc:
+        except (httpx.HTTPError, UnicodeError, ElementTree.ParseError) as exc:
             raise BotError(
                 "Web-пошук тимчасово недоступний: пошуковий сервіс відхилив запит "
                 "або перевищено час очікування. Спробуйте пізніше."
@@ -75,11 +84,18 @@ class WebSearch:
     @staticmethod
     def _normalize(results: list[dict], max_results: int) -> list[dict]:
         normalized = []
-        for result in results[:max_results]:
+        for result in results:
+            if not isinstance(result, dict):
+                continue
             url = str(result.get("href", ""))
             try:
                 parsed = urlsplit(url)
-                if parsed.scheme not in {"http", "https"} or not parsed.hostname:
+                if (
+                    parsed.scheme not in {"http", "https"}
+                    or not parsed.hostname
+                    or parsed.username is not None
+                    or parsed.password is not None
+                ):
                     continue
             except ValueError:
                 continue
@@ -90,4 +106,6 @@ class WebSearch:
                     "snippet": str(result.get("body", ""))[:1000],
                 }
             )
+            if len(normalized) == max_results:
+                break
         return normalized

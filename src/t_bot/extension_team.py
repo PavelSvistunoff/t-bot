@@ -6,6 +6,8 @@ import hashlib
 import json
 import logging
 import os
+import stat
+import tempfile
 from collections.abc import Awaitable, Callable
 from pathlib import Path
 from uuid import uuid4
@@ -161,23 +163,39 @@ class ExtensionTeam:
         self.directory = settings.data_dir / "team_runs"
 
     async def save(self, report: dict) -> None:
+        snapshot = copy.deepcopy(report)
+
         def write() -> None:
-            directory = self.directory / report["id"]
+            directory = self.directory / snapshot["id"]
             directory.mkdir(parents=True, exist_ok=True, mode=0o700)
-            temporary = directory / "report.tmp"
-            temporary.write_text(json.dumps(report, ensure_ascii=False, indent=2))
-            temporary.chmod(0o600)
-            os.replace(temporary, directory / "report.json")
+            descriptor, path = tempfile.mkstemp(prefix=".report-", suffix=".tmp", dir=directory)
+            temporary = Path(path)
+            try:
+                with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
+                    json.dump(snapshot, stream, ensure_ascii=False, indent=2)
+                    stream.flush()
+                    os.fsync(stream.fileno())
+                os.replace(temporary, directory / "report.json")
+            finally:
+                temporary.unlink(missing_ok=True)
 
         await asyncio.to_thread(write)
 
     @staticmethod
     def _load(path: Path) -> dict:
         try:
-            report = json.loads(path.read_text())
-            required = {"id", "user_id", "status", "stage", "extension_id"}
-            if not isinstance(report, dict) or not required <= report.keys():
-                raise ValueError("Missing report fields")
+            descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            with os.fdopen(descriptor, "r", encoding="utf-8") as stream:
+                if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+                    raise ValueError("Report is not a regular file")
+                report = json.load(stream)
+            required = {"id", "status", "stage", "extension_id"}
+            if (
+                not isinstance(report, dict)
+                or any(not isinstance(report.get(field), str) for field in required)
+                or type(report.get("user_id")) is not int
+            ):
+                raise ValueError("Invalid report fields")
             if report["id"] != path.parent.name:
                 raise ValueError("Report ID differs from directory")
             return report
@@ -189,9 +207,13 @@ class ExtensionTeam:
         if not self.directory.exists():
             return []
         reports = []
-        for path in sorted(
-            self.directory.glob("*/report.json"), key=lambda p: p.stat().st_mtime, reverse=True
-        ):
+        candidates = []
+        for path in self.directory.glob("*/report.json"):
+            try:
+                candidates.append((path.stat().st_mtime_ns, path))
+            except OSError:
+                logger.warning("team_report.unreadable")
+        for _, path in sorted(candidates, reverse=True):
             try:
                 data = self._load(path)
             except BotError:
@@ -201,7 +223,9 @@ class ExtensionTeam:
                 reports.append(
                     {k: data.get(k) for k in ("id", "extension_id", "status", "stage", "error")}
                 )
-        return reports[:20]
+                if len(reports) == 20:
+                    break
+        return reports
 
     def report(self, build_id: str, user_id: int) -> dict:
         self.settings.authorize(user_id)
@@ -225,14 +249,18 @@ class ExtensionTeam:
                 logger.warning("team_report.unreadable")
                 continue
             if report["status"] in {"running", "approved"}:
-                candidate = report.get("candidate", {})
-                manifest = candidate.get("manifest", {})
-                key = (manifest.get("id", ""), manifest.get("version", 0))
-                digest = hashlib.sha256(candidate.get("source", "").encode()).hexdigest()
-                if (active_extensions or {}).get(key) == digest:
-                    report.update(status="active", stage="completed", version=key[1])
-                    await self.save(report)
-                    continue
+                candidate = report.get("candidate")
+                manifest = candidate.get("manifest") if isinstance(candidate, dict) else None
+                source = candidate.get("source") if isinstance(candidate, dict) else None
+                if isinstance(manifest, dict) and isinstance(source, str):
+                    name, version = manifest.get("id"), manifest.get("version")
+                    if isinstance(name, str) and type(version) is int:
+                        key = (name, version)
+                        digest = hashlib.sha256(source.encode()).hexdigest()
+                        if (active_extensions or {}).get(key) == digest:
+                            report.update(status="active", stage="completed", version=version)
+                            await self.save(report)
+                            continue
                 report.update(
                     status="interrupted", error="Процес бота завершився під час конвеєра."
                 )

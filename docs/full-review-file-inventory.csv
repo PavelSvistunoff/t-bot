@@ -1,0 +1,109 @@
+path,area,review_method,changed
+.env.example,packaging_configuration,"build, lock or shell syntax check; configuration review",yes
+.github/workflows/checks.yml,ci,workflow configuration review,no
+.gitignore,repository_support,inventory only,no
+.idea/.gitignore,repository_support,inventory only,no
+.idea/misc.xml,repository_support,inventory only,no
+.idea/modules.xml,repository_support,inventory only,no
+.idea/t-bot.iml,repository_support,inventory only,no
+.idea/vcs.xml,repository_support,inventory only,no
+AGENTS.md,documentation,"requirements, setup and audit references",no
+LICENSE,repository_support,inventory only,no
+README.md,documentation,"requirements, setup and audit references",yes
+TASK.md,documentation,"requirements, setup and audit references",no
+docs/code-review-2026-12-08.md,documentation,"requirements, setup and audit references",no
+docs/full-review-2026-12-08.md,documentation,"requirements, setup and audit references",yes
+docs/full-review-file-inventory.csv,repository_support,inventory only,yes
+examples/weather_cherkasy.manifest.json,examples,example inventory; static checks for Python,no
+examples/weather_cherkasy.py,examples,example inventory; static checks for Python,no
+examples/word_count.manifest.json,examples,example inventory; static checks for Python,no
+examples/word_count.py,examples,example inventory; static checks for Python,no
+examples/writer.manifest.json,examples,example inventory; static checks for Python,no
+examples/writer.py,examples,example inventory; static checks for Python,no
+factory-reset,packaging_configuration,"build, lock or shell syntax check; configuration review",no
+pyproject.toml,packaging_configuration,"build, lock or shell syntax check; configuration review",no
+src/t_bot/__init__.py,entrypoints,subsystem review; Ruff; mypy; offline regression suite,no
+src/t_bot/__main__.py,entrypoints,subsystem review; Ruff; mypy; offline regression suite,no
+src/t_bot/application.py,entrypoints,subsystem review; Ruff; mypy; offline regression suite,no
+src/t_bot/basic_tools.py,built_in_tools,subsystem review; Ruff; mypy; offline regression suite,yes
+src/t_bot/candidate_validation.py,extension_team_qa,subsystem review; Ruff; mypy; offline regression suite,no
+src/t_bot/cli.py,entrypoints,subsystem review; Ruff; mypy; offline regression suite,yes
+src/t_bot/config.py,entrypoints,subsystem review; Ruff; mypy; offline regression suite,yes
+src/t_bot/console.py,built_in_tools,subsystem review; Ruff; mypy; offline regression suite,yes
+src/t_bot/control.py,entrypoints,subsystem review; Ruff; mypy; offline regression suite,no
+src/t_bot/current_time.py,built_in_tools,subsystem review; Ruff; mypy; offline regression suite,no
+src/t_bot/dependencies.py,extension_runtime,subsystem review; Ruff; mypy; offline regression suite,no
+src/t_bot/development_progress.py,extension_team_qa,subsystem review; Ruff; mypy; offline regression suite,no
+src/t_bot/development_supervisor.py,extension_team_qa,subsystem review; Ruff; mypy; offline regression suite,no
+src/t_bot/errors.py,entrypoints,subsystem review; Ruff; mypy; offline regression suite,no
+src/t_bot/extension_team.py,extension_team_qa,subsystem review; Ruff; mypy; offline regression suite,yes
+src/t_bot/extensions.py,extension_runtime,subsystem review; Ruff; mypy; offline regression suite,yes
+src/t_bot/factory_reset.py,entrypoints,subsystem review; Ruff; mypy; offline regression suite,yes
+src/t_bot/filesystem.py,built_in_tools,subsystem review; Ruff; mypy; offline regression suite,yes
+src/t_bot/help_guide.py,built_in_tools,subsystem review; Ruff; mypy; offline regression suite,yes
+src/t_bot/image_quality.py,extension_team_qa,subsystem review; Ruff; mypy; offline regression suite,no
+src/t_bot/jobs.py,telegram_delivery,subsystem review; Ruff; mypy; offline regression suite,yes
+src/t_bot/logging_setup.py,entrypoints,subsystem review; Ruff; mypy; offline regression suite,no
+src/t_bot/manifest.py,extension_runtime,subsystem review; Ruff; mypy; offline regression suite,no
+src/t_bot/ollama.py,ai_runtime,subsystem review; Ruff; mypy; offline regression suite,no
+src/t_bot/qa_expectations.py,extension_team_qa,subsystem review; Ruff; mypy; offline regression suite,no
+src/t_bot/research_sources.py,extension_team_qa,subsystem review; Ruff; mypy; offline regression suite,no
+src/t_bot/runtime.py,ai_runtime,subsystem review; Ruff; mypy; offline regression suite,yes
+src/t_bot/sandbox.py,extension_runtime,subsystem review; Ruff; mypy; offline regression suite,yes
+src/t_bot/sandbox_worker.py,extension_runtime,subsystem review; Ruff; mypy; offline regression suite,no
+src/t_bot/screenshot.py,built_in_tools,subsystem review; Ruff; mypy; offline regression suite,no
+src/t_bot/sqlite_tools.py,built_in_tools,subsystem review; Ruff; mypy; offline regression suite,yes
+src/t_bot/store.py,telegram_delivery,subsystem review; Ruff; mypy; offline regression suite,yes
+src/t_bot/supervisor.py,entrypoints,subsystem review; Ruff; mypy; offline regression suite,yes
+src/t_bot/task_progress.py,telegram_delivery,subsystem review; Ruff; mypy; offline regression suite,no
+src/t_bot/team_agents.py,ai_runtime,subsystem review; Ruff; mypy; offline regression suite,no
+src/t_bot/team_evidence.py,extension_team_qa,subsystem review; Ruff; mypy; offline regression suite,no
+src/t_bot/telegram.py,telegram_delivery,subsystem review; Ruff; mypy; offline regression suite,yes
+src/t_bot/tool_names.py,built_in_tools,subsystem review; Ruff; mypy; offline regression suite,yes
+src/t_bot/web_search.py,built_in_tools,subsystem review; Ruff; mypy; offline regression suite,yes
+src/t_bot/webpage.py,built_in_tools,subsystem review; Ruff; mypy; offline regression suite,yes
+start,packaging_configuration,"build, lock or shell syntax check; configuration review",no
+tests/conftest.py,tests,test inventory; Ruff; offline suite unless marked live,no
+tests/test_analyst_webpages.py,tests,test inventory; Ruff; offline suite unless marked live,no
+tests/test_application.py,tests,test inventory; Ruff; offline suite unless marked live,no
+tests/test_basic_tools.py,tests,test inventory; Ruff; offline suite unless marked live,yes
+tests/test_bounded_process.py,tests,test inventory; Ruff; offline suite unless marked live,no
+tests/test_console.py,tests,test inventory; Ruff; offline suite unless marked live,yes
+tests/test_control.py,tests,test inventory; Ruff; offline suite unless marked live,no
+tests/test_current_time.py,tests,test inventory; Ruff; offline suite unless marked live,no
+tests/test_dependencies.py,tests,test inventory; Ruff; offline suite unless marked live,no
+tests/test_dependency_resolver.py,tests,test inventory; Ruff; offline suite unless marked live,no
+tests/test_development_progress.py,tests,test inventory; Ruff; offline suite unless marked live,no
+tests/test_development_supervisor.py,tests,test inventory; Ruff; offline suite unless marked live,no
+tests/test_extension_composition.py,tests,test inventory; Ruff; offline suite unless marked live,no
+tests/test_extension_dependencies.py,tests,test inventory; Ruff; offline suite unless marked live,no
+tests/test_extension_permissions.py,tests,test inventory; Ruff; offline suite unless marked live,no
+tests/test_extension_team.py,tests,test inventory; Ruff; offline suite unless marked live,yes
+tests/test_extensions.py,tests,test inventory; Ruff; offline suite unless marked live,yes
+tests/test_factory_reset.py,tests,test inventory; Ruff; offline suite unless marked live,yes
+tests/test_file_attachments.py,tests,test inventory; Ruff; offline suite unless marked live,no
+tests/test_filesystem.py,tests,test inventory; Ruff; offline suite unless marked live,no
+tests/test_help.py,tests,test inventory; Ruff; offline suite unless marked live,no
+tests/test_image_pipeline.py,tests,test inventory; Ruff; offline suite unless marked live,no
+tests/test_jobs.py,tests,test inventory; Ruff; offline suite unless marked live,yes
+tests/test_live.py,tests,test inventory; Ruff; offline suite unless marked live,no
+tests/test_ollama.py,tests,test inventory; Ruff; offline suite unless marked live,no
+tests/test_pipeline_repairs.py,tests,test inventory; Ruff; offline suite unless marked live,no
+tests/test_qa_expectations.py,tests,test inventory; Ruff; offline suite unless marked live,no
+tests/test_research_sources.py,tests,test inventory; Ruff; offline suite unless marked live,no
+tests/test_runtime_no_content.py,tests,test inventory; Ruff; offline suite unless marked live,yes
+tests/test_sandbox.py,tests,test inventory; Ruff; offline suite unless marked live,no
+tests/test_screenshot.py,tests,test inventory; Ruff; offline suite unless marked live,no
+tests/test_screenshot_telegram.py,tests,test inventory; Ruff; offline suite unless marked live,no
+tests/test_simplified_workflow.py,tests,test inventory; Ruff; offline suite unless marked live,no
+tests/test_sqlite_tools.py,tests,test inventory; Ruff; offline suite unless marked live,no
+tests/test_startup_config.py,tests,test inventory; Ruff; offline suite unless marked live,no
+tests/test_store.py,tests,test inventory; Ruff; offline suite unless marked live,no
+tests/test_supervisor.py,tests,test inventory; Ruff; offline suite unless marked live,yes
+tests/test_symbolic_pipeline.py,tests,test inventory; Ruff; offline suite unless marked live,no
+tests/test_team_evidence.py,tests,test inventory; Ruff; offline suite unless marked live,no
+tests/test_telegram.py,tests,test inventory; Ruff; offline suite unless marked live,no
+tests/test_weather_example.py,tests,test inventory; Ruff; offline suite unless marked live,no
+tests/test_web_search.py,tests,test inventory; Ruff; offline suite unless marked live,yes
+tests/test_webpage.py,tests,test inventory; Ruff; offline suite unless marked live,no
+uv.lock,packaging_configuration,"build, lock or shell syntax check; configuration review",no

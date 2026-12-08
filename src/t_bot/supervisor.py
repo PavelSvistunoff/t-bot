@@ -115,7 +115,15 @@ def stop_supervisor(settings: Settings) -> None:
         try:
             fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
-            pid = int(handle.read())
-            os.kill(pid, signal.SIGTERM)
+            try:
+                pid = int(handle.read())
+            except ValueError as exc:
+                raise BotError("Supervisor ще не записав PID; повторіть команду.") from exc
+            if pid <= 1:
+                raise BotError("Некоректний PID supervisor; сигнал не надіслано.") from None
+            try:
+                os.kill(pid, signal.SIGTERM)
+            except ProcessLookupError as exc:
+                raise BotError("Supervisor уже завершився.") from exc
             return
         raise BotError("Supervisor не запущено.")

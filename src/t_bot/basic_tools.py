@@ -19,6 +19,20 @@ from t_bot.web_search import WebSearch
 from t_bot.webpage import WebpageReader
 
 
+async def run_sync_operation[**P, T](
+    operation: Callable[P, T], *args: P.args, **kwargs: P.kwargs
+) -> T:
+    """Retain the coroutine's concurrency slot until blocking work actually stops."""
+    task = asyncio.create_task(asyncio.to_thread(operation, *args, **kwargs))
+    try:
+        return await asyncio.shield(task)
+    except asyncio.CancelledError:
+        # Running threads cannot be cancelled. Finish their bounded operation
+        # before releasing a conversation, but never publish a cancelled result.
+        await asyncio.shield(asyncio.gather(task, return_exceptions=True))
+        raise
+
+
 class BasicTools:
     def __init__(
         self,
@@ -29,6 +43,7 @@ class BasicTools:
         help_provider: Callable[[], str] = render_help,
         file_sender: Callable[[str, bytes], Awaitable[dict]] | None = None,
         dependency_installer: Callable[[list[str]], Awaitable[list[str]]] | None = None,
+        internal_sqlite_allowed: Callable[[int], bool] = lambda _: False,
     ):
         self.dependency_installer = dependency_installer
         self.file_sender = file_sender
@@ -37,6 +52,7 @@ class BasicTools:
         self.authorize = authorize
         self.audit = audit
         self.screenshot_sender = screenshot_sender
+        self.internal_sqlite_allowed = internal_sqlite_allowed
         self.timezone = settings.bot_timezone
         self.filesystem = FileSystem(
             settings.filesystem_root,
@@ -171,7 +187,7 @@ class BasicTools:
         user_id = self.authorize()
         self.audit(user_id, "filesystem." + name, path[:500])
         try:
-            return await asyncio.to_thread(operation, path, *args)
+            return await run_sync_operation(operation, path, *args)
         except BotError as exc:
             return {"error": str(exc)}
         except FileNotFoundError:
@@ -220,7 +236,7 @@ class BasicTools:
         self.audit(user_id, "web.search", "public_search")
         try:
             async with self.search_slots:
-                return await asyncio.to_thread(self.web.search, query, max_results)
+                return await run_sync_operation(self.web.search, query, max_results)
         except BotError as exc:
             return {"error": str(exc)}
 
@@ -250,15 +266,24 @@ class BasicTools:
     ) -> dict:
         user_id = self.authorize()
         self.audit(user_id, "sqlite." + name, database[:128])
+        permitted = self.internal_sqlite_allowed(user_id)
+        if self.sqlite.internal_database_key(database) and not permitted:
+            return {
+                "error": "Службові SQLite-бази доступні лише явно дозволеним ID у приватному чаті."
+            }
         try:
-            return await asyncio.to_thread(operation, *args)
+            if name == "list":
+                return await run_sync_operation(
+                    self.sqlite.list_databases, include_internal=permitted
+                )
+            return await run_sync_operation(operation, *args)
         except BotError as exc:
             return {"error": str(exc)}
         except (OSError, sqlite3.Error):
             return {"error": "Не вдалося відкрити SQLite-базу. Перевірте файл і права доступу."}
 
     async def list_databases(self) -> dict:
-        """List SQLite databases: state/session are read-only; user database files are writable."""
+        """List SQLite databases: user databases and authorized read-only diagnostics."""
         return await self._database_operation("list", "", self.sqlite.list_databases)
 
     async def create_database(self, name: str) -> dict:

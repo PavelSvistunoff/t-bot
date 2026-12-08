@@ -46,7 +46,8 @@ TOOL_EXAMPLES = {
     "database_schema": "Покажи структуру бази notes (ID візьми зі списку баз).",
     "table_schema": "Покажи колонки, ключі й індекси таблиці items у базі notes.",
     "execute_sql": "У базі notes виконай SELECT * FROM items LIMIT 10; "
-    "для значень використовуй параметри. state/session доступні лише для читання.",
+    "для значень використовуй параметри. state/session доступні лише дозволеним операторам "
+    "у приватному чаті й тільки для читання.",
     "execute_sql_script": "У базі notes створи таблицю items(id INTEGER PRIMARY KEY, "
     "text TEXT), потім додай рядок. Користувацькі бази дозволяють зміну даних.",
     "run_command": "Виконай команду pwd у робочому каталозі; покажи stdout, stderr "

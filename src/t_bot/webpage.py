@@ -172,6 +172,7 @@ class WebpageReader:
                     headers={
                         "User-Agent": "t-bot/0.1",
                         "Accept": "text/html,application/xhtml+xml,text/plain",
+                        "Accept-Encoding": "identity",
                     },
                 ) as client:
                     current = url
@@ -187,6 +188,11 @@ class WebpageReader:
                                 )
                                 continue
                             response.raise_for_status()
+                            if (
+                                response.headers.get("content-encoding", "identity").lower()
+                                != "identity"
+                            ):
+                                raise BotError("Стиснуті відповіді вебсторінок не підтримуються.")
                             content_type = (
                                 response.headers.get("content-type", "text/html")
                                 .split(";", 1)[0]
@@ -204,9 +210,9 @@ class WebpageReader:
                                 )
                             body = bytearray()
                             async for chunk in response.aiter_bytes(chunk_size=8192):
-                                body.extend(chunk)
-                                if len(body) > self.max_bytes:
+                                if len(body) + len(chunk) > self.max_bytes:
                                     raise BotError("Вебсторінка перевищує WEBPAGE_MAX_BYTES.")
+                                body.extend(chunk)
                             result = await asyncio.to_thread(
                                 extract_text,
                                 bytes(body),

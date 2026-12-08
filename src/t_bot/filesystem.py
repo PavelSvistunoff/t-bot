@@ -16,6 +16,37 @@ MAX_LISTING_CHARS = 10000
 MAX_READ_CHARS = 12000
 
 
+def validate_workspace_root(root: Path, protected: tuple[Path, ...]) -> Path:
+    if root.resolve() != root or any(
+        part.casefold() in BLOCKED_COMPONENTS or part.casefold().startswith(".env")
+        for part in root.parts
+    ):
+        raise BotError("FILESYSTEM_ROOT не може бути секретним каталогом або посиланням.")
+    if any(root.is_relative_to(path) or path.is_relative_to(root) for path in protected):
+        raise BotError("FILESYSTEM_ROOT має бути окремим від стану, коду й середовища Python.")
+    return root
+
+
+def private_workspace_paths(root: Path) -> list[Path]:
+    """Identify existing private entries without following symbolic links."""
+    hidden = []
+    for directory, folders, files in os.walk(root, followlinks=False):
+        for name in [*folders, *files]:
+            path = Path(directory) / name
+            private = name.casefold() in BLOCKED_COMPONENTS or name.casefold().startswith(".env")
+            try:
+                info = path.lstat()
+            except FileNotFoundError:
+                continue
+            if stat.S_ISLNK(info.st_mode):
+                continue
+            if private or (stat.S_ISREG(info.st_mode) and info.st_nlink > 1):
+                hidden.append(path)
+                if name in folders:
+                    folders.remove(name)
+    return hidden
+
+
 class FileSystem:
     def __init__(self, root: Path, max_file_bytes: int, protected_paths: tuple[Path, ...]):
         self.root = root.resolve()

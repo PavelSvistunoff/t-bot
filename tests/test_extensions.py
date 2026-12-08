@@ -120,3 +120,18 @@ def test_remote_json_schema_references_are_forbidden():
                 "input_schema": {"type": "object", "$ref": "http://localhost/private"},
             }
         )
+
+
+async def test_validation_example_uses_a_disposable_workspace(components, settings):
+    _, extensions, _, _ = components
+    source = '''from pathlib import Path
+
+def invoke(payload: dict) -> dict:
+    """Write the sample from the ordinary tool invocation."""
+    Path("sample.txt").write_text(payload["text"])
+    return {"written": True}
+'''
+    record = await extensions.install(manifest(), source, 1)
+    assert not (settings.filesystem_root / "sample.txt").exists()
+    assert await extensions.invoke(record, {"text": "confirmed invocation"}, 1) == {"written": True}
+    assert (settings.filesystem_root / "sample.txt").read_text() == "confirmed invocation"

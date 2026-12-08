@@ -74,3 +74,30 @@ async def test_stop_child_kills_and_reaps_after_grace_period():
         if child.returncode is None:
             child.kill()
             await child.wait()
+
+
+def test_stop_never_signals_when_a_locked_pid_record_is_invalid(settings, monkeypatch):
+    import pytest
+
+    from t_bot.errors import BotError
+    from t_bot.supervisor import process_lock, stop_supervisor
+
+    path = settings.data_dir / "supervisor.lock"
+    sent = []
+    monkeypatch.setattr("t_bot.supervisor.os.kill", lambda *args: sent.append(args))
+    with process_lock(path):
+        path.write_text("0")
+        with pytest.raises(BotError, match="PID"):
+            stop_supervisor(settings)
+    assert sent == []
+
+
+def test_backup_is_rejected_inside_the_bot_workspace(settings):
+    import pytest
+
+    from t_bot.errors import BotError
+
+    destination = settings.filesystem_root / "backup"
+    with pytest.raises(BotError, match="FILESYSTEM_ROOT"):
+        backup(settings, destination)
+    assert not destination.exists()

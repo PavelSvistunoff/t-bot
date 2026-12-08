@@ -108,3 +108,15 @@ async def test_busy_conversation_does_not_block_another_conversation(settings, s
     finally:
         release.set()
         await jobs.shutdown()
+
+
+async def test_cancelling_a_queued_job_releases_capacity_immediately(settings, store):
+    settings.queue_size = 1
+    jobs = Jobs(settings, store, RecordingRuntime())
+    assert jobs.submit(100, 1, 5, "first")
+    assert not jobs.submit(100, 1, 5, "Telegram retry")
+    assert jobs.queue.full()
+    jobs.cancel(100, 1, 5)
+    assert jobs.queue.empty()
+    assert jobs.submit(101, 1, 5, "second")
+    assert store.job(100)["status"] == "cancelled"

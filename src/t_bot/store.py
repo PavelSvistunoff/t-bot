@@ -39,6 +39,12 @@ class Store:
                 ON extensions(id) WHERE active=1;
         """)
         self._migrate_outbox()
+        self.connection.executescript("""
+            CREATE INDEX IF NOT EXISTS outbox_pending
+                ON outbox(id) WHERE sent=0 AND delivery_error IS NULL;
+            CREATE INDEX IF NOT EXISTS jobs_by_conversation
+                ON jobs(user_id, chat_id, id DESC);
+        """)
 
     def _migrate_outbox(self) -> None:
         with self.transaction() as db:
@@ -88,6 +94,10 @@ class Store:
                 db.execute("INSERT OR IGNORE INTO updates VALUES (?)", (update_id,)).rowcount == 1
             )
 
+    def has_update(self, update_id: int) -> bool:
+        row = self.connection.execute("SELECT 1 FROM updates WHERE id=?", (update_id,)).fetchone()
+        return row is not None
+
     def enqueue(self, update_id: int, user_id: int, chat_id: int, text: str) -> bool:
         with self.transaction() as db:
             if not db.execute("INSERT OR IGNORE INTO updates VALUES (?)", (update_id,)).rowcount:
@@ -122,15 +132,17 @@ class Store:
             is not None
         )
 
-    def finish(self, job_id: int, status: str, result: str) -> None:
+    def finish(self, job_id: int, status: str, result: str) -> bool:
         with self.transaction() as db:
             row = db.execute(
                 "UPDATE jobs SET status=?,result=? WHERE id=? AND status IN ('queued','running') "
                 "RETURNING chat_id",
                 (status, result, job_id),
             ).fetchone()
-            if row is not None:
-                db.execute("INSERT INTO outbox(chat_id,text) VALUES (?,?)", (row[0], result))
+            if row is None:
+                return False
+            db.execute("INSERT INTO outbox(chat_id,text) VALUES (?,?)", (row[0], result))
+            return True
 
     def recover(self) -> None:
         rows = self.connection.execute(

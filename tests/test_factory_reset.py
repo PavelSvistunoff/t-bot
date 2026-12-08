@@ -134,3 +134,19 @@ def test_uv_managed_interpreter_survives_cache_cleanup(tmp_path, monkeypatch):
     factory_reset(tmp_path, settings)
     assert interpreter.read_text() == "keep"
     assert not wheel.exists()
+
+
+def test_reset_rejects_an_explicit_storage_alias_to_a_project_directory(tmp_path):
+    real_workspace = tmp_path / "user-data"
+    note = write(real_workspace / "keep.txt")
+    alias = tmp_path / "custom-workspace"
+    alias.symlink_to(real_workspace, target_is_directory=True)
+    settings = Settings(
+        _env_file=None,
+        data_dir=tmp_path / "data",
+        extensions_dir=tmp_path / "data/extensions",
+        filesystem_root=alias,
+    )
+    with pytest.raises(BotError, match="symlink"):
+        factory_reset(tmp_path, settings)
+    assert note.read_text() == "keep"

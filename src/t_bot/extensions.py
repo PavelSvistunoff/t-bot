@@ -4,7 +4,9 @@ import ast
 import asyncio
 import hashlib
 import json
+import os
 import re
+import stat
 import tempfile
 from pathlib import Path
 from typing import Literal
@@ -129,7 +131,30 @@ class Extensions:
                 if depth >= self.settings.max_delegation_depth:
                     raise BotError("Перевищено глибину делегування.")
 
-    async def validate_source(self, manifest: Manifest, source: str, directory: Path) -> dict:
+    @staticmethod
+    def verified_source(record: ExtensionRecord, directory: Path) -> bytes:
+        path = directory / "extension.py"
+        try:
+            flags = os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW
+            descriptor = os.open(path, flags)
+            with os.fdopen(descriptor, "rb") as stream:
+                if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+                    raise BotError("Код розширення має бути звичайним файлом.")
+                source = stream.read(64001)
+        except OSError as exc:
+            raise BotError("Не вдалося прочитати код збереженого розширення.") from exc
+        if len(source) > 64000 or hashlib.sha256(source).hexdigest() != record.digest:
+            raise BotError("Код розширення змінився після перевірки. Створіть нову версію.")
+        return source
+
+    async def validate_source(
+        self,
+        manifest: Manifest,
+        source: str,
+        directory: Path,
+        *,
+        validation_workspace: Path | None = None,
+    ) -> dict:
         if len(source.encode()) > 64000:
             raise BotError("Код розширення завеликий.")
         try:
@@ -143,7 +168,14 @@ class Extensions:
             jsonschema.Draft202012Validator.check_schema(manifest.input_schema)
             jsonschema.Draft202012Validator.check_schema(manifest.output_schema)
             (directory / "extension.py").write_text(source)
-            return await self.sandbox.execute(directory, manifest.model_dump(), "validate", {})
+            return await self.sandbox.execute(
+                directory,
+                manifest.model_dump(),
+                "validate",
+                {},
+                verified_source=source.encode(),
+                validation_workspace=validation_workspace,
+            )
         except (SyntaxError, ValueError, jsonschema.SchemaError) as exc:
             raise BotError(f"Некоректний контракт розширення: {str(exc)[:500]}") from exc
 
@@ -190,14 +222,15 @@ class Extensions:
     async def invoke(self, record: ExtensionRecord, payload: dict, user_id: int) -> dict:
         self.settings.authorize(user_id)
         path = self.directory(record.manifest)
-        if hashlib.sha256((path / "extension.py").read_bytes()).hexdigest() != record.digest:
-            raise BotError("Код розширення змінився після перевірки. Створіть нову версію.")
+        source = self.verified_source(record, path)
         try:
             jsonschema.validate(payload, record.manifest.input_schema)
         except jsonschema.ValidationError as exc:
             raise BotError(f"Некоректні аргументи інструмента: {exc.message[:300]}") from exc
         self.store.audit(user_id, "extension.invoke", record.manifest.id)
-        result = await self.sandbox.execute(path, record.manifest.model_dump(), "invoke", payload)
+        result = await self.sandbox.execute(
+            path, record.manifest.model_dump(), "invoke", payload, verified_source=source
+        )
         try:
             jsonschema.validate(result, record.manifest.output_schema)
         except jsonschema.ValidationError as exc:
@@ -219,10 +252,10 @@ class Extensions:
                     raise BotError("Вкажіть версію для активації або відкату.")
                 record = self.get(extension_id, version)
                 path = self.directory(record.manifest)
-                source = (path / "extension.py").read_text()
-                if hashlib.sha256(source.encode()).hexdigest() != record.digest:
-                    raise BotError("Контрольна сума версії не збігається.")
-                await self.sandbox.execute(path, record.manifest.model_dump(), "validate", {})
+                source = self.verified_source(record, path)
+                await self.sandbox.execute(
+                    path, record.manifest.model_dump(), "validate", {}, verified_source=source
+                )
                 self.check_graph([r for r in active if r.manifest.id != extension_id] + [record])
                 with self.store.transaction() as db:
                     db.execute("UPDATE extensions SET active=0 WHERE id=?", (extension_id,))
@@ -466,43 +499,55 @@ class Extensions:
             if any(getattr(candidate, field) != getattr(base, field) for field in fixed):
                 raise BotError("Генератор змінив обов’язкові поля маніфесту.")
             with tempfile.TemporaryDirectory(prefix="team-validate-") as temporary:
-                result = await self.validate_source(candidate, generated["source"], Path(temporary))
-            validated = {"manifest": candidate.model_dump(), "source": generated["source"]}
-            if candidate.kind == "tool":
-                oracle = await reference_values(validated, "", {})
-                validated["smoke_result"] = verify_smoke_result(
-                    request, candidate.model_dump(), result, oracle
+                directory = await asyncio.to_thread(Path(temporary).resolve)
+                workspace = directory / "workspace"
+                result = await self.validate_source(
+                    candidate, generated["source"], directory, validation_workspace=workspace
                 )
-                path = next(
-                    (result[key] for key in ("file_path", "image_path", "path") if key in result),
-                    None,
-                )
-                if isinstance(path, str) and Path(path).suffix.casefold() in IMAGE_SUFFIXES:
-                    metadata = await self.sandbox.execute(
-                        None, candidate.model_dump(), "inspect_image", {"path": path}
+                validated = {"manifest": candidate.model_dump(), "source": generated["source"]}
+                if candidate.kind == "tool":
+                    oracle = await reference_values(validated, "", {})
+                    validated["smoke_result"] = verify_smoke_result(
+                        request, candidate.model_dump(), result, oracle
                     )
-                    if not metadata["nonblank"]:
-                        raise BotError(
-                            "Зображення порожнє: потрібен намальований вміст, а не лише файл."
+                    path = next(
+                        (
+                            result[key]
+                            for key in ("file_path", "image_path", "path")
+                            if key in result
+                        ),
+                        None,
+                    )
+                    if isinstance(path, str) and Path(path).suffix.casefold() in IMAGE_SUFFIXES:
+                        metadata = await self.sandbox.execute(
+                            None,
+                            candidate.model_dump(),
+                            "inspect_image",
+                            {"path": path},
+                            validation_workspace=workspace,
                         )
-                    validated["smoke_result"]["image"] = metadata
-                if random_image_request(request):
-                    if (
-                        not isinstance(path, str)
-                        or Path(path).suffix.casefold() not in IMAGE_SUFFIXES
-                    ):
-                        raise BotError(
-                            "Генератор має повертати шлях до зображення у FILESYSTEM_ROOT."
-                        )
-                    with tempfile.TemporaryDirectory(prefix="team-images-") as temporary:
-                        directory = Path(temporary)
-                        (directory / "extension.py").write_text(generated["source"])
-                        checks = await self.sandbox.execute(
-                            directory, candidate.model_dump(), "image_probe", {}
-                        )
-                    if not checks["passed"]:
-                        raise BotError(checks["feedback"])
-                    validated["smoke_result"]["image_checks"] = checks
+                        if not metadata["nonblank"]:
+                            raise BotError(
+                                "Зображення порожнє: потрібен намальований вміст, а не лише файл."
+                            )
+                        validated["smoke_result"]["image"] = metadata
+                    if random_image_request(request):
+                        if (
+                            not isinstance(path, str)
+                            or Path(path).suffix.casefold() not in IMAGE_SUFFIXES
+                        ):
+                            raise BotError(
+                                "Генератор має повертати шлях до зображення у FILESYSTEM_ROOT."
+                            )
+                        with tempfile.TemporaryDirectory(prefix="team-images-") as temporary:
+                            directory = Path(temporary)
+                            (directory / "extension.py").write_text(generated["source"])
+                            checks = await self.sandbox.execute(
+                                directory, candidate.model_dump(), "image_probe", {}
+                            )
+                        if not checks["passed"]:
+                            raise BotError(checks["feedback"])
+                        validated["smoke_result"]["image_checks"] = checks
             return validated
 
         async def execute_tests(generated: dict, tests: str) -> dict:

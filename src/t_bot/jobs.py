@@ -56,6 +56,14 @@ class SessionQueue:
         if not self.pending and not self.active:
             self.drained.set()
 
+    def remove_pending(self, job_id: int) -> None:
+        for entry in self.pending:
+            if entry[0] == job_id:
+                self.pending.remove(entry)
+                if not self.pending and not self.active:
+                    self.drained.set()
+                break
+
     async def join(self) -> None:
         await self.drained.wait()
 
@@ -79,16 +87,19 @@ class Jobs:
 
     def submit(self, update_id: int, user_id: int, chat_id: int, text: str) -> bool:
         self.settings.authorize(user_id)
+        if self.store.has_update(update_id):
+            return False
         if not self.accepting:
             raise BotError("Бот завершує роботу. Надішліть запит після перезапуску.")
         if len(text) > self.settings.max_input_chars:
             raise BotError("Повідомлення завелике.")
         if self.queue.full():
             raise BotError("Черга заповнена. Спробуйте пізніше.")
-        if not self.store.enqueue(update_id, user_id, chat_id, text):
-            return False
+        with self.store.transaction():
+            if not self.store.enqueue(update_id, user_id, chat_id, text):
+                return False
+            self.store.notify(chat_id, f"Задачу {update_id} додано до черги. /cancel {update_id}")
         self.queue.put_nowait(update_id, (user_id, chat_id))
-        self.store.notify(chat_id, f"Задачу {update_id} додано до черги. /cancel {update_id}")
         return True
 
     def cancel(self, job_id: int, user_id: int, chat_id: int) -> str:
@@ -101,10 +112,12 @@ class Jobs:
             raise BotError("Доступ до задачі заборонено.")
         if job["status"] not in {"queued", "running"}:
             return "Задача вже завершена."
+        if not self.store.finish(job_id, "cancelled", f"Задачу {job_id} скасовано."):
+            return "Задача вже завершена."
+        self.queue.remove_pending(job_id)
         task = self.running.get(job_id)
         if task:
             task.cancel()
-        self.store.finish(job_id, "cancelled", f"Задачу {job_id} скасовано.")
         return "Скасування запитано."
 
     async def worker(self) -> None:
@@ -116,7 +129,7 @@ class Jobs:
                     continue
                 with self.store.transaction() as db:
                     db.execute("UPDATE jobs SET status='running' WHERE id=?", (job_id,))
-                self.store.notify(job["chat_id"], f"Виконую задачу {job_id}…")
+                    self.store.notify(job["chat_id"], f"Виконую задачу {job_id}…")
                 task = asyncio.create_task(self.execute(job))
                 self.running[job_id] = task
                 try:
@@ -136,8 +149,8 @@ class Jobs:
         logger.info("job.started", extra=extra)
         try:
             result = await self.runtime.run(job["user_id"], job["chat_id"], job_id, job["text"])
-            self.store.finish(job_id, "done", result)
-            logger.info("job.done", extra=extra)
+            if self.store.finish(job_id, "done", result):
+                logger.info("job.done", extra=extra)
         except asyncio.CancelledError:
             if self.store.job(job_id)["status"] != "cancelled":
                 self.store.finish(job_id, "interrupted", f"Задачу {job_id} перервано.")

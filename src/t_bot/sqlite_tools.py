@@ -110,17 +110,17 @@ class SQLiteTools:
             raise BotError("Імена state, session і sessions зарезервовані для службових баз.")
         return database
 
-    def _path(self, database: str) -> tuple[Path, bool]:
+    @staticmethod
+    def internal_database_key(database: str) -> str | None:
         alias = database.casefold()
-        if alias in {
-            "state",
-            "state.sqlite3",
-            "session",
-            "sessions",
-            "session.sqlite3",
-            "sessions.sqlite3",
-        }:
-            key = "state" if alias.startswith("state") else "session"
+        if alias in {"state", "state.sqlite3"}:
+            return "state"
+        if alias in {"session", "sessions", "session.sqlite3", "sessions.sqlite3"}:
+            return "session"
+        return None
+
+    def _path(self, database: str) -> tuple[Path, bool]:
+        if key := self.internal_database_key(database):
             path = self.system[key]
             read_only = True
         else:
@@ -200,14 +200,19 @@ class SQLiteTools:
         finally:
             connection.close()
 
-    def list_databases(self) -> dict:
-        databases = [
-            {"database": name, "read_only": True, "exists": path.is_file()}
-            for name, path in self.system.items()
-        ]
+    def list_databases(self, *, include_internal: bool = True) -> dict:
+        databases = (
+            [
+                {"database": name, "read_only": True, "exists": path.is_file()}
+                for name, path in self.system.items()
+            ]
+            if include_internal
+            else []
+        )
+        limit = len(databases) + 100
         if self.database_dir.exists():
             for path in sorted(self.database_dir.iterdir()):
-                if len(databases) >= 102:
+                if len(databases) >= limit:
                     return {"databases": databases, "truncated": True}
                 try:
                     _, read_only = self._path(path.name)

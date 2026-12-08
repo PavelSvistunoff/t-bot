@@ -125,3 +125,19 @@ def test_omitted_result_count_respects_the_configured_cap(monkeypatch):
 
     monkeypatch.setattr("t_bot.web_search.DDGS", Provider)
     assert len(WebSearch(5, 2).search("Python")["results"]) == 1
+
+
+def test_search_falls_back_when_primary_has_only_unusable_results(monkeypatch):
+    class Provider:
+        def __init__(self, **kwargs):
+            pass
+
+        def text(self, *args, **kwargs):
+            return [None, {"href": "not a web link"}]
+
+    monkeypatch.setattr("t_bot.web_search.DDGS", Provider)
+    monkeypatch.setattr(
+        WebSearch, "_bing_rss", lambda *args: [{"title": "Docs", "href": "https://example.org"}]
+    )
+    result = WebSearch(5, 5).search("docs")
+    assert result["provider"] == "bing_rss" and result["results"][0]["title"] == "Docs"

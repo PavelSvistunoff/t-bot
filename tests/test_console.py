@@ -81,9 +81,10 @@ async def test_secrets_are_not_inherited_or_read(components, settings, tmp_path,
     runtime, _, _, _ = components
     monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "private-token")
     monkeypatch.setenv("T_BOT_SUPERVISED", "1")
-    secret = tmp_path / ".env"
+    settings.filesystem_root.mkdir()
+    secret = settings.filesystem_root / ".env"
     secret.write_text("private-token")
-    filesystem = FileSystem(tmp_path, 262144, ())
+    filesystem = FileSystem(settings.filesystem_root, 262144, ())
     console = Console(settings, filesystem)
     console.project = tmp_path
     code = (
@@ -93,8 +94,7 @@ async def test_secrets_are_not_inherited_or_read(components, settings, tmp_path,
     result = await console.run("python -c " + shlex.quote(code))
     assert result["stdout"].strip() == "None\nNone"
     result = await console.run("cat .env")
-    assert result["exit_code"] != 0
-    assert "private-token" not in result["stdout"]
+    assert not result["stdout"]
 
 
 @pytest.mark.parametrize("attack", ["direct", "hardlink", "symlink"])

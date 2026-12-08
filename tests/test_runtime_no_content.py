@@ -130,3 +130,19 @@ async def test_team_result_is_reported_without_model_summary(components, monkeyp
     assert "Створено plotter v1" in result and "QA: 3" in result
     assert "/build " in result and "MODEL_RETURNED_NO_CONTENT" not in result
     assert len(calls) == 1
+
+
+async def test_task_deadline_includes_preflight_model_check(components, settings, monkeypatch):
+    import asyncio
+
+    import pytest
+
+    runtime, _, _, _ = components
+    settings.task_timeout_seconds = 1
+
+    async def unavailable(_model):
+        await asyncio.Future()
+
+    monkeypatch.setattr(runtime.ollama, "require_model", unavailable)
+    with pytest.raises(TimeoutError):
+        await asyncio.wait_for(runtime.run(1, 5, 31, "hello"), timeout=1.5)

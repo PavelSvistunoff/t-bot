@@ -48,6 +48,17 @@ def reset_targets(project: Path, settings: Settings) -> list[Path]:
         settings.filesystem_root,
         settings.sqlite_database_dir,
     ]
+    for original, current in zip(settings._configured_storage_paths, configured, strict=False):
+        try:
+            if current is None or original.resolve() != current.resolve():
+                continue
+            for ancestor in (original, *original.parents):
+                if ancestor.resolve() == project:
+                    break
+                if ancestor.is_symlink():
+                    raise BotError(f"Каталог очищення не може бути symlink: {ancestor}")
+        except (OSError, RuntimeError) as exc:
+            raise BotError("Не вдалося перевірити шлях для заводського скидання.") from exc
     targets = [project / name for name in ("data", "workspace", "backups")]
     cache = project / ".cache"
     runtimes = [Path(value).resolve() for value in (sys.prefix, sys.base_prefix)]
@@ -71,7 +82,10 @@ def reset_targets(project: Path, settings: Settings) -> list[Path]:
             raise BotError(f"Каталог містить активний Python-інтерпретатор: {target}")
         if any((project / name).is_relative_to(target) for name in PRESERVED):
             raise BotError(f"Каталог містить код або конфігурацію проєкту: {target}")
-        if any(part in PRESERVED for part in target.relative_to(project).parts):
+        if any(
+            part in PRESERVED or part.casefold().startswith(".env")
+            for part in target.relative_to(project).parts
+        ):
             raise BotError(f"Захищений шлях: {target}")
         current = project
         for part in target.relative_to(project).parts:
@@ -123,9 +137,9 @@ def factory_reset(project: Path, settings: Settings, *, dry_run: bool = False) -
     if dry_run:
         return targets
     with ExitStack() as locks:
-        if settings.data_dir.exists():
-            for name in sorted(LOCK_NAMES):
-                locks.enter_context(process_lock(settings.data_dir / name))
+        settings.data_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+        for name in sorted(LOCK_NAMES):
+            locks.enter_context(process_lock(settings.data_dir / name))
         # Validate everything before removal; no partial cleanup on configuration errors.
         for path in targets:
             if settings.data_dir.is_relative_to(path) and settings.data_dir.exists():

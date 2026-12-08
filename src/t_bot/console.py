@@ -12,7 +12,7 @@ from pathlib import Path
 
 from t_bot.config import Settings
 from t_bot.errors import BotError
-from t_bot.filesystem import FileSystem
+from t_bot.filesystem import FileSystem, private_workspace_paths, validate_workspace_root
 
 
 @dataclass
@@ -53,6 +53,8 @@ class Console:
             self.project / "AGENTS.md",
         ]
         private = [
+            self.settings.data_dir,
+            self.settings.extensions_dir,
             self.project / ".env",
             Path.home() / ".ssh",
             Path.home() / ".aws",
@@ -62,6 +64,8 @@ class Console:
 
     def _command(self, command: str, temporary: Path) -> list[str]:
         readable, protected, private = self._paths(temporary)
+        root = validate_workspace_root(self.filesystem.root, tuple(protected))
+        private += private_workspace_paths(root)
         shell = ["/bin/sh", "-c", command]
         if sys.platform == "darwin" and shutil.which("sandbox-exec"):
 
@@ -121,14 +125,11 @@ class Console:
                     result += ["--ro-bind", str(path), str(path)]
             for path in (self.filesystem.root, temporary):
                 result += ["--bind", str(path), str(path)]
-            for path in protected:
-                if path.exists():
-                    result += ["--ro-bind", str(path), str(path)]
             for path in private:
                 if path.is_file():
                     result += ["--ro-bind", "/dev/null", str(path)]
                 elif path.is_dir():
-                    result += ["--tmpfs", str(path)]
+                    result += ["--tmpfs", str(path), "--remount-ro", str(path)]
             return [*result, *shell]
         raise BotError("Консоль потребує macOS sandbox-exec або Linux bubblewrap.")
 
@@ -168,13 +169,13 @@ class Console:
             raise BotError(
                 f"Таймаут має бути від 1 до {self.settings.console_timeout_seconds} секунд."
             )
-        directory = await asyncio.to_thread(self.filesystem.directory_path, cwd)
         with tempfile.TemporaryDirectory(prefix="t-bot-console-") as name:
             temporary = await asyncio.to_thread(Path(name).resolve)
-            arguments = self._command(command, temporary)
+            arguments = await asyncio.to_thread(self._command, command, temporary)
+            directory = await asyncio.to_thread(self.filesystem.directory_path, cwd)
             environment = {
                 "PATH": (
-                    f"{Path(sys.executable).parent}:/usr/bin:/bin:/usr/sbin:/sbin:"
+                    f"{Path(sys.executable).parent.resolve()}:/usr/bin:/bin:/usr/sbin:/sbin:"
                     "/opt/homebrew/bin:/usr/local/bin"
                 ),
                 "HOME": str(temporary),

@@ -1,11 +1,12 @@
 import json
+import re
 import sys
 from pathlib import Path
 from typing import Annotated
 from urllib.parse import urlparse
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from pydantic import Field, SecretStr, field_validator, model_validator
+from pydantic import Field, PrivateAttr, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
 PositiveInt = Annotated[int, Field(gt=0)]
@@ -25,6 +26,7 @@ class Settings(BaseSettings):
     attachment_max_bytes: Annotated[int, Field(ge=1, le=50_000_000)] = 50_000_000
     filesystem_max_file_bytes: PositiveInt = 262144
     sqlite_database_dir: Path | None = None
+    internal_sqlite_user_ids: Annotated[set[int], NoDecode] = Field(default_factory=set)
     sqlite_query_timeout_seconds: PositiveInt = 5
     sqlite_max_rows: Annotated[int, Field(ge=1, le=1000)] = 100
     webpage_timeout_seconds: PositiveInt = 15
@@ -57,11 +59,22 @@ class Settings(BaseSettings):
     shutdown_timeout_seconds: PositiveInt = 20
     restart_cooldown_seconds: PositiveInt = 60
 
+    _configured_storage_paths: tuple[Path, ...] = PrivateAttr(default=())
+
     @field_validator("ollama_base_url")
     @classmethod
     def validate_url(cls, value: str) -> str:
         parsed = urlparse(value)
-        if parsed.scheme not in {"http", "https"} or not parsed.hostname or parsed.username:
+        if (
+            parsed.scheme not in {"http", "https"}
+            or not parsed.hostname
+            or parsed.username is not None
+            or parsed.password is not None
+            or parsed.query
+            or parsed.fragment
+            or any(character.isspace() or ord(character) < 32 for character in value)
+            or (parsed.port is not None and not 1 <= parsed.port <= 65535)
+        ):
             raise ValueError("OLLAMA_BASE_URL must be an HTTP URL without credentials")
         return value.rstrip("/")
 
@@ -76,22 +89,43 @@ class Settings(BaseSettings):
             ) from exc
         return value
 
-    @field_validator("allowed_user_ids", "allowed_dependencies", mode="before")
+    @field_validator(
+        "allowed_user_ids", "internal_sqlite_user_ids", "allowed_dependencies", mode="before"
+    )
     @classmethod
     def parse_access_lists(cls, value: object) -> object:
         if isinstance(value, str):
             return json.loads(value) if value.strip() else []
         return value
 
-    @field_validator("allowed_user_ids")
+    @field_validator("allowed_user_ids", "internal_sqlite_user_ids")
     @classmethod
     def validate_users(cls, value: set[int]) -> set[int]:
         if any(user_id <= 0 for user_id in value):
-            raise ValueError("ALLOWED_USER_IDS must contain positive Telegram user IDs")
+            raise ValueError("User ID lists must contain positive Telegram user IDs")
         return value
+
+    @field_validator("allowed_dependencies")
+    @classmethod
+    def validate_allowed_dependencies(cls, values: set[str]) -> set[str]:
+        if len(values) > 64 or any(
+            not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]*==[a-zA-Z0-9_.+!-]+", value)
+            for value in values
+        ):
+            raise ValueError("ALLOWED_DEPENDENCIES requires pinned package==version entries")
+        return values
 
     @model_validator(mode="after")
     def validate_paths(self) -> "Settings":
+        self._configured_storage_paths = tuple(
+            path.absolute()
+            for path in (
+                self.data_dir,
+                self.extensions_dir,
+                self.filesystem_root,
+                self.sqlite_database_dir or self.data_dir / "databases",
+            )
+        )
         self.data_dir = self.data_dir.resolve()
         self.extensions_dir = self.extensions_dir.resolve()
         self.filesystem_root = self.filesystem_root.resolve()

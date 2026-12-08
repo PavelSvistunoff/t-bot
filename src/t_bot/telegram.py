@@ -282,7 +282,9 @@ class TelegramAdapter:
             if len(args) not in {1, 2}:
                 raise BotError("/source ID [VERSION]")
             record = self.extensions.get(args[0], int(args[1]) if len(args) == 2 else None)
-            source = (self.extensions.directory(record.manifest) / "extension.py").read_text()
+            source = self.extensions.verified_source(
+                record, self.extensions.directory(record.manifest)
+            ).decode("utf-8")
             return record.manifest.model_dump_json(indent=2) + "\n\n" + source
         if command == "/extension":
             if len(args) not in {2, 3}:

@@ -73,10 +73,14 @@ def backup(settings: Settings, destination: Path) -> None:
     from t_bot.supervisor import process_lock
 
     destination = destination.resolve()
-    if destination.is_relative_to(settings.data_dir) or destination.is_relative_to(
-        settings.extensions_dir
-    ):
-        raise BotError("Резервну копію слід зберігати поза робочими каталогами.")
+    protected = (
+        settings.data_dir,
+        settings.extensions_dir,
+        settings.filesystem_root,
+        settings.sqlite_database_dir,
+    )
+    if any(path is not None and destination.is_relative_to(path) for path in protected):
+        raise BotError("Резервну копію слід зберігати поза робочими каталогами та FILESYSTEM_ROOT.")
     # Taking the worker lock guarantees registry, files and ADK DB form one stopped snapshot.
     with process_lock(settings.data_dir / "worker.lock"):
         destination.mkdir(parents=True, exist_ok=False, mode=0o700)

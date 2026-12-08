@@ -431,3 +431,18 @@ async def test_root_returns_team_result_without_second_model_call(components, mo
     result = await runtime.run(1, 5, 7, "Create doubler")
     assert "Створено doubler v1" in result and "QA: 3" in result
     assert model.calls == 1
+
+
+async def test_report_recovery_tolerates_an_incomplete_candidate(components):
+    _, extensions, _, _ = components
+    report = {
+        "id": "a" * 32,
+        "extension_id": "sample",
+        "user_id": 1,
+        "status": "approved",
+        "stage": "activation",
+        "candidate": None,
+    }
+    await extensions.team.save(report)
+    await extensions.team.recover({})
+    assert extensions.team.report(report["id"], 1)["status"] == "interrupted"
