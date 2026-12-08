@@ -143,9 +143,11 @@ async def test_memory_limit_is_enforced(settings, tmp_path):
             '''import time
 
 def invoke(payload: dict) -> dict:
-    """Keep the interpreter alive for RSS monitoring."""
+    """Retain a real allocation long enough to exercise the memory limit."""
+    data = bytearray(64 * 1024 * 1024)
+    data[::4096] = b"x" * (len(data) // 4096)
     time.sleep(2)
-    return {}
+    return {"length": len(data)}
 ''',
         )
 

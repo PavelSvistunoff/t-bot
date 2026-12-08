@@ -112,3 +112,16 @@ def test_invalid_and_oversized_rss_is_rejected(monkeypatch, body):
     )
     with pytest.raises(BotError):
         WebSearch(5, 10)._bing_rss("Python")
+
+
+def test_omitted_result_count_respects_the_configured_cap(monkeypatch):
+    class Provider:
+        def __init__(self, **kwargs):
+            pass
+
+        def text(self, query, **kwargs):
+            assert kwargs["max_results"] == 2
+            return [{"title": "Python", "href": "https://python.org"}]
+
+    monkeypatch.setattr("t_bot.web_search.DDGS", Provider)
+    assert len(WebSearch(5, 2).search("Python")["results"]) == 1

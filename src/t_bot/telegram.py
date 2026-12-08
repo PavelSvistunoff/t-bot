@@ -91,9 +91,12 @@ class TelegramAdapter:
             )
             .build()
         )
-        self.application.add_handler(MessageHandler(filters.TEXT, self.handle))
+        self.application.add_handler(
+            MessageHandler(filters.UpdateType.MESSAGE & filters.TEXT, self.handle)
+        )
         self.application.add_error_handler(self.on_error)
         self.sender: asyncio.Task | None = None
+        self.initialized = False
         self.sending = True
         self._outbox_resume_at = 0.0
         self.screen_capture = ScreenCapture(
@@ -360,6 +363,7 @@ class TelegramAdapter:
 
     async def start(self) -> None:
         await self.application.initialize()  # getMe verifies the configured token.
+        self.initialized = True
         await self.application.start()
         assert self.application.updater is not None
         await self.application.updater.start_polling(drop_pending_updates=False)
@@ -368,6 +372,8 @@ class TelegramAdapter:
     async def stop_polling(self) -> None:
         if self.application.updater and self.application.updater.running:
             await self.application.updater.stop()
+        if self.application.running:
+            await self.application.stop()
 
     async def close(self) -> None:
         self.sending = False
@@ -375,10 +381,10 @@ class TelegramAdapter:
             self.sender.cancel()
             await asyncio.gather(self.sender, return_exceptions=True)
         try:
-            async with asyncio.timeout(5):
-                await self.flush()
+            if self.initialized:
+                async with asyncio.timeout(5):
+                    await self.flush()
         except TimeoutError:
             pass  # Undelivered messages remain durable for next startup.
-        if self.application.running:
-            await self.application.stop()
-        await self.application.shutdown()
+        finally:
+            await self.application.shutdown()

@@ -315,6 +315,9 @@ def main() -> None:
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
     if sys.platform.startswith("linux"):
         limit = request["memory_mb"] * 1024 * 1024
+        # RLIMIT_AS restricts new allocations, not memory already mapped by the interpreter.
+        if resource.getrusage(resource.RUSAGE_SELF).ru_maxrss * 1024 > limit:
+            raise MemoryError("Worker startup already exceeds the sandbox memory limit")
         resource.setrlimit(resource.RLIMIT_AS, (limit, limit))
         resource.setrlimit(resource.RLIMIT_NPROC, (0, 0))
     os.environ["TMPDIR"] = str(Path(request["directory"]) / "tmp")

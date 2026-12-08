@@ -50,3 +50,27 @@ async def test_backup_contains_state_sessions_and_extensions(settings, store, co
         assert (backup_path / "team_runs" / report["id"] / "report.json").is_file()
     finally:
         copied.close()
+
+
+async def test_stop_child_kills_and_reaps_after_grace_period():
+    from t_bot.supervisor import stop_child
+
+    script = (
+        "import signal, time; "
+        "signal.signal(signal.SIGTERM, signal.SIG_IGN); "
+        "print('ready', flush=True); time.sleep(60)"
+    )
+    child = await asyncio.create_subprocess_exec(
+        sys.executable, "-c", script, stdout=asyncio.subprocess.PIPE
+    )
+    waiter = asyncio.create_task(child.wait())
+    try:
+        async with asyncio.timeout(5):
+            assert await child.stdout.readline() == b"ready\n"
+            await stop_child(child, waiter, grace_seconds=0.01)
+        assert child.returncode == -9
+        assert not waiter.cancelled()
+    finally:
+        if child.returncode is None:
+            child.kill()
+            await child.wait()

@@ -4,6 +4,7 @@ import json
 import os
 import shutil
 import sqlite3
+from contextlib import closing
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -87,8 +88,8 @@ def backup(settings: Settings, destination: Path) -> None:
         source = settings.data_dir / "sessions.sqlite3"
         if source.exists():
             with (
-                sqlite3.connect(source) as db,
-                sqlite3.connect(destination / source.name) as target,
+                closing(sqlite3.connect(source)) as db,
+                closing(sqlite3.connect(destination / source.name)) as target,
             ):
                 db.backup(target)
         shutil.copytree(settings.extensions_dir, destination / "extensions")

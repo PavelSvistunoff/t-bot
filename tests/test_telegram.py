@@ -167,3 +167,24 @@ async def test_definite_rejection_does_not_block_next_reply(outbox_adapter, stor
         "SELECT id,sent,delivery_error FROM outbox ORDER BY id"
     ).fetchall()
     assert [tuple(row) for row in rows] == [(ids[0], 0, "BadRequest"), (ids[1], 1, None)]
+
+
+async def test_edits_are_not_dispatched_as_new_requests(settings, store, components):
+    from datetime import UTC, datetime
+
+    from telegram import Chat, Message, Update, User
+
+    runtime, extensions, _, control = components
+    adapter = TelegramAdapter(
+        settings, store, runtime.ollama, extensions, Jobs(settings, store, runtime), control
+    )
+    message = Message(
+        message_id=5,
+        date=datetime.now(UTC),
+        chat=Chat(5, "private"),
+        from_user=User(1, "User", False),
+        text="/restart",
+    )
+    handler = adapter.application.handlers[0][0]
+    assert handler.check_update(Update(100, message=message))
+    assert not handler.check_update(Update(101, edited_message=message))

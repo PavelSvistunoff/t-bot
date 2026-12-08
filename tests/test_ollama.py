@@ -32,3 +32,35 @@ async def test_missing_model_and_unavailable_service():
             await client.models()
     finally:
         await client.close()
+
+
+@pytest.mark.parametrize(
+    "path, malformed",
+    [
+        ("/api/tags", []),
+        ("/api/tags", {"models": [None]}),
+        ("/api/show", {"capabilities": None}),
+        ("/api/chat", {"message": None}),
+    ],
+)
+async def test_malformed_provider_responses_are_reported_as_bot_errors(path, malformed):
+    def transport(request):
+        valid = {
+            "/api/tags": {"models": [{"name": "available"}]},
+            "/api/show": {"capabilities": ["completion"]},
+            "/api/chat": {"message": {"content": "{}"}},
+        }
+        return httpx.Response(
+            200, json=malformed if request.url.path == path else valid[request.url.path]
+        )
+
+    client = Ollama("http://localhost:11434")
+    await client.close()
+    client.client = httpx.AsyncClient(
+        base_url="http://localhost:11434", transport=httpx.MockTransport(transport)
+    )
+    try:
+        with pytest.raises(BotError):
+            await client.generate("available", "test")
+    finally:
+        await client.close()

@@ -4,7 +4,7 @@ import json
 import sqlite3
 import time
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from pathlib import Path
 from typing import Any
 
@@ -124,9 +124,13 @@ class Store:
 
     def finish(self, job_id: int, status: str, result: str) -> None:
         with self.transaction() as db:
-            db.execute("UPDATE jobs SET status=?,result=? WHERE id=?", (status, result, job_id))
-            chat_id = db.execute("SELECT chat_id FROM jobs WHERE id=?", (job_id,)).fetchone()[0]
-            db.execute("INSERT INTO outbox(chat_id,text) VALUES (?,?)", (chat_id, result))
+            row = db.execute(
+                "UPDATE jobs SET status=?,result=? WHERE id=? AND status IN ('queued','running') "
+                "RETURNING chat_id",
+                (status, result, job_id),
+            ).fetchone()
+            if row is not None:
+                db.execute("INSERT INTO outbox(chat_id,text) VALUES (?,?)", (row[0], result))
 
     def recover(self) -> None:
         rows = self.connection.execute(
@@ -168,5 +172,5 @@ class Store:
             )
 
     def backup(self, destination: Path) -> None:
-        with sqlite3.connect(destination) as target:
+        with closing(sqlite3.connect(destination)) as target:
             self.connection.backup(target)

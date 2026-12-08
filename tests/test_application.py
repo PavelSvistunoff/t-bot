@@ -39,3 +39,45 @@ async def test_worker_restart_recovers_pending_notification(settings, monkeypatc
         assert any("Перезапуск завершено" in row["text"] for row in store.pending_messages())
     finally:
         store.close()
+
+
+async def test_worker_releases_resources_after_polling_cleanup_fails(settings, monkeypatch):
+    import pytest
+
+    from t_bot.runtime import AgentRuntime
+
+    closed = []
+
+    async def start(adapter):
+        raise RuntimeError("startup failed")
+
+    async def stop_polling(adapter):
+        raise RuntimeError("polling cleanup failed")
+
+    async def close(adapter):
+        closed.append("telegram")
+
+    close_ollama = Ollama.close
+    close_runtime = AgentRuntime.close
+
+    async def runtime_close(runtime):
+        await close_runtime(runtime)
+        closed.append("runtime")
+
+    async def ollama_close(ollama):
+        await close_ollama(ollama)
+        closed.append("ollama")
+
+    monkeypatch.setattr(TelegramAdapter, "start", start)
+    monkeypatch.setattr(TelegramAdapter, "stop_polling", stop_polling)
+    monkeypatch.setattr(TelegramAdapter, "close", close)
+    monkeypatch.setattr(AgentRuntime, "close", runtime_close)
+    monkeypatch.setattr(Ollama, "close", ollama_close)
+    with pytest.raises(RuntimeError, match="polling cleanup failed"):
+        await run_worker(settings)
+    assert closed == ["telegram", "runtime", "ollama"]
+    store = Store(settings.data_dir / "state.sqlite3")
+    try:
+        assert store.get("worker_state")["ready"] is False
+    finally:
+        store.close()

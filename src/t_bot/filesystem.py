@@ -114,8 +114,8 @@ class FileSystem:
             )
             with os.fdopen(descriptor, "rb") as handle:
                 info = os.fstat(handle.fileno())
-                if not stat.S_ISREG(info.st_mode):
-                    raise BotError("Читання підтримується лише для звичайних файлів.")
+                if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                    raise BotError("Дозволені лише звичайні файли без жорстких посилань.")
                 data = handle.read(self.max_file_bytes + 1)
         if len(data) > self.max_file_bytes:
             raise BotError("Файл перевищує FILESYSTEM_MAX_FILE_BYTES.")

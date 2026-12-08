@@ -135,6 +135,8 @@ class SQLiteTools:
         if not stat.S_ISREG(info.st_mode) or path.is_symlink():
             raise BotError("База має бути звичайним файлом без символьного посилання.")
         if not read_only:
+            if info.st_nlink != 1:
+                raise BotError("Користувацька база не може мати жорстких посилань.")
             if path.parent.resolve() != self.database_dir:
                 raise BotError("База виходить за межі SQLITE_DATABASE_DIR.")
             for protected in self.system.values():
@@ -283,8 +285,10 @@ class SQLiteTools:
         }
 
     def execute_sql(
-        self, database: str, sql: str, parameters_json: str = "[]", max_rows: int = 100
+        self, database: str, sql: str, parameters_json: str = "[]", max_rows: int | None = None
     ) -> dict:
+        if max_rows is None:
+            max_rows = min(100, self.max_rows)
         if not 1 <= max_rows <= self.max_rows:
             raise BotError(f"max_rows має бути від 1 до {self.max_rows}.")
         if not sql.strip() or len(sql) > MAX_SQL_CHARS:

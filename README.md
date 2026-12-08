@@ -330,7 +330,7 @@ flowchart LR
 import os
 from pathlib import Path
 
-root = Path(os.environ["FILESSYSTEM_ROOT"])
+root = Path(os.environ["FILESYSTEM_ROOT"])
 (root / "report.txt").write_text("Результат", encoding="utf-8")
 ```
 

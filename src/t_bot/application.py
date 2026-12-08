@@ -2,6 +2,7 @@ import asyncio
 import os
 import signal
 import time
+from contextlib import AsyncExitStack
 
 from t_bot.config import Settings
 from t_bot.control import RestartControl
@@ -23,18 +24,28 @@ async def run_worker(settings: Settings) -> int:
     for sig in (signal.SIGINT, signal.SIGTERM):
         loop.add_signal_handler(sig, stop.set)
     with process_lock(settings.data_dir / "worker.lock"):
-        store = Store(settings.data_dir / "state.sqlite3")
-        ollama = Ollama(settings.ollama_base_url, settings.model_timeout_seconds)
-        sandbox = Sandbox(settings)
-        extensions = Extensions(settings, store, sandbox, ollama)
-        pending_restart = store.get("restart_pending")
-        restart = RestartControl(settings, store, stop)
-        runtime = AgentRuntime(settings, store, ollama, extensions, restart)
-        jobs = Jobs(settings, store, runtime)
-        adapter = TelegramAdapter(settings, store, ollama, extensions, jobs, restart)
-        runtime.screenshot_sender = adapter.send_screenshot
-        runtime.file_sender = adapter.send_file
-        try:
+        async with AsyncExitStack() as cleanup:
+            store = Store(settings.data_dir / "state.sqlite3")
+            cleanup.callback(store.close)
+            cleanup.callback(
+                lambda: store.set("worker_state", {"ready": False, "stopped": time.time()})
+            )
+            ollama = Ollama(settings.ollama_base_url, settings.model_timeout_seconds)
+            cleanup.push_async_callback(ollama.close)
+            sandbox = Sandbox(settings)
+            extensions = Extensions(settings, store, sandbox, ollama)
+            pending_restart = store.get("restart_pending")
+            restart = RestartControl(settings, store, stop)
+            runtime = AgentRuntime(settings, store, ollama, extensions, restart)
+            cleanup.push_async_callback(runtime.close)
+            jobs = Jobs(settings, store, runtime)
+            adapter = TelegramAdapter(settings, store, ollama, extensions, jobs, restart)
+            cleanup.push_async_callback(adapter.close)
+            cleanup.push_async_callback(jobs.shutdown)
+            cleanup.push_async_callback(adapter.stop_polling)
+            cleanup.callback(setattr, jobs, "accepting", False)
+            runtime.screenshot_sender = adapter.send_screenshot
+            runtime.file_sender = adapter.send_file
             await extensions.team.recover(
                 {(r.manifest.id, r.manifest.version): r.digest for r in extensions.records()}
             )
@@ -61,17 +72,9 @@ async def run_worker(settings: Settings) -> int:
                 },
             )
             if pending_restart:
-                store.notify(pending_restart["chat_id"], f"Перезапуск завершено. Бот {health}.")
-                if store.get("restart_pending") == pending_restart:
-                    store.set("restart_pending", None)
+                with store.transaction():
+                    store.notify(pending_restart["chat_id"], f"Перезапуск завершено. Бот {health}.")
+                    if store.get("restart_pending") == pending_restart:
+                        store.set("restart_pending", None)
             await stop.wait()
-        finally:
-            jobs.accepting = False
-            await adapter.stop_polling()
-            await jobs.shutdown()
-            await adapter.close()
-            await runtime.close()
-            await ollama.close()
-            store.set("worker_state", {"ready": False, "stopped": time.time()})
-            store.close()
         return RESTART_EXIT_CODE if restart.requested else 0

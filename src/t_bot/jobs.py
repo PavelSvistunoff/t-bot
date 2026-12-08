@@ -1,6 +1,6 @@
 import asyncio
 import logging
-from collections import defaultdict
+from collections import deque
 
 from t_bot.config import Settings
 from t_bot.errors import BotError
@@ -10,13 +10,62 @@ from t_bot.store import Store
 logger = logging.getLogger(__name__)
 
 
+class SessionQueue:
+    """Bounded FIFO per conversation; workers never wait on a busy conversation."""
+
+    def __init__(self, maxsize: int):
+        self.maxsize = maxsize
+        self.pending: deque[tuple[int, tuple[int, int]]] = deque()
+        self.active: dict[int, tuple[int, int]] = {}
+        self.busy: set[tuple[int, int]] = set()
+        self.changed = asyncio.Event()
+        self.drained = asyncio.Event()
+        self.drained.set()
+
+    def qsize(self) -> int:
+        return len(self.pending)
+
+    def empty(self) -> bool:
+        return not self.pending
+
+    def full(self) -> bool:
+        return self.qsize() >= self.maxsize
+
+    def put_nowait(self, job_id: int, session: tuple[int, int]) -> None:
+        if self.full():
+            raise asyncio.QueueFull
+        self.pending.append((job_id, session))
+        self.drained.clear()
+        self.changed.set()
+
+    async def get(self) -> int:
+        while True:
+            for entry in self.pending:
+                job_id, session = entry
+                if session not in self.busy:
+                    self.pending.remove(entry)
+                    self.busy.add(session)
+                    self.active[job_id] = session
+                    return job_id
+            self.changed.clear()
+            await self.changed.wait()
+
+    def task_done(self, job_id: int) -> None:
+        self.busy.remove(self.active.pop(job_id))
+        self.changed.set()
+        if not self.pending and not self.active:
+            self.drained.set()
+
+    async def join(self) -> None:
+        await self.drained.wait()
+
+
 class Jobs:
     def __init__(self, settings: Settings, store: Store, runtime: AgentRuntime):
         self.settings = settings
         self.store = store
         self.runtime = runtime
-        self.queue: asyncio.Queue[int] = asyncio.Queue(maxsize=settings.queue_size)
-        self.locks: dict[tuple[int, int], asyncio.Lock] = defaultdict(asyncio.Lock)
+        self.queue = SessionQueue(settings.queue_size)
         self.running: dict[int, asyncio.Task] = {}
         self.workers: list[asyncio.Task] = []
         self.accepting = True
@@ -38,7 +87,7 @@ class Jobs:
             raise BotError("Черга заповнена. Спробуйте пізніше.")
         if not self.store.enqueue(update_id, user_id, chat_id, text):
             return False
-        self.queue.put_nowait(update_id)
+        self.queue.put_nowait(update_id, (user_id, chat_id))
         self.store.notify(chat_id, f"Задачу {update_id} додано до черги. /cancel {update_id}")
         return True
 
@@ -63,24 +112,23 @@ class Jobs:
             job_id = await self.queue.get()
             try:
                 job = self.store.job(job_id)
-                async with self.locks[(job["user_id"], job["chat_id"])]:
-                    if self.store.job(job_id)["status"] != "queued":
-                        continue
-                    with self.store.transaction() as db:
-                        db.execute("UPDATE jobs SET status='running' WHERE id=?", (job_id,))
-                    self.store.notify(job["chat_id"], f"Виконую задачу {job_id}…")
-                    task = asyncio.create_task(self.execute(job))
-                    self.running[job_id] = task
-                    try:
-                        await task
-                    except asyncio.CancelledError:
-                        worker = asyncio.current_task()
-                        if worker is not None and worker.cancelling():
-                            raise
-                    finally:
-                        self.running.pop(job_id, None)
+                if job["status"] != "queued":
+                    continue
+                with self.store.transaction() as db:
+                    db.execute("UPDATE jobs SET status='running' WHERE id=?", (job_id,))
+                self.store.notify(job["chat_id"], f"Виконую задачу {job_id}…")
+                task = asyncio.create_task(self.execute(job))
+                self.running[job_id] = task
+                try:
+                    await task
+                except asyncio.CancelledError:
+                    worker = asyncio.current_task()
+                    if worker is not None and worker.cancelling():
+                        raise
+                finally:
+                    self.running.pop(job_id, None)
             finally:
-                self.queue.task_done()
+                self.queue.task_done(job_id)
 
     async def execute(self, job: dict) -> None:
         job_id = job["id"]

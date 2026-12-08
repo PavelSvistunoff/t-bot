@@ -97,3 +97,12 @@ def test_protected_paths_cannot_be_accessed_using_different_case(tmp_path):
     filesystem = FileSystem(tmp_path, 64, (private,))
     with pytest.raises(BotError, match="внутрішніх"):
         filesystem.read_file("PRIVATE/state.sqlite3")
+
+
+def test_text_reads_require_a_single_link(filesystem):
+    filesystem.write_file("document.txt", "ordinary workspace document")
+    (filesystem.root / "alias.txt").hardlink_to(filesystem.root / "document.txt")
+    with pytest.raises(BotError, match="жорстких"):
+        filesystem.read_file("document.txt")
+    (filesystem.root / "alias.txt").unlink()
+    assert filesystem.read_file("document.txt")["content"] == "ordinary workspace document"

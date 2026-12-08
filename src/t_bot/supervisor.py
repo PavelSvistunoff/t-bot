@@ -55,15 +55,9 @@ async def supervise(settings: Settings) -> int:
             try:
                 await asyncio.wait([wait_child, wait_stop], return_when=asyncio.FIRST_COMPLETED)
                 if stop.is_set() and child.returncode is None:
-                    child.terminate()
-                    try:
-                        async with asyncio.timeout(settings.shutdown_timeout_seconds + 20):
-                            await wait_child
-                    except TimeoutError:
-                        child.kill()
-                        await wait_child
+                    await stop_child(child, wait_child, settings.shutdown_timeout_seconds + 20)
                     return 0
-                code = await wait_child
+                code = await asyncio.shield(wait_child)
                 if code == 0:
                     return 0
                 now = time.monotonic()
@@ -88,10 +82,29 @@ async def supervise(settings: Settings) -> int:
                 except TimeoutError:
                     continue
             finally:
+                if child.returncode is None:
+                    await stop_child(child, wait_child, settings.shutdown_timeout_seconds + 20)
                 wait_stop.cancel()
                 await asyncio.gather(wait_stop, return_exceptions=True)
 
     return 0
+
+
+async def stop_child(
+    child: asyncio.subprocess.Process, wait_child: asyncio.Task[int], grace_seconds: float
+) -> None:
+    # asyncio.wait leaves the reaper alive when the grace period expires.
+    try:
+        child.terminate()
+    except ProcessLookupError:
+        pass  # The worker exited after we checked its return code.
+    done, _ = await asyncio.wait({wait_child}, timeout=grace_seconds)
+    if not done:
+        try:
+            child.kill()
+        except ProcessLookupError:
+            pass
+    await wait_child
 
 
 def stop_supervisor(settings: Settings) -> None:

@@ -15,7 +15,9 @@ class WebSearch:
         self.timeout_seconds = timeout_seconds
         self.max_results = max_results
 
-    def search(self, query: str, max_results: int = 5) -> dict:
+    def search(self, query: str, max_results: int | None = None) -> dict:
+        if max_results is None:
+            max_results = min(5, self.max_results)
         query = query.strip()
         if not query or len(query) > 500:
             raise BotError("Пошуковий запит має містити від 1 до 500 символів.")

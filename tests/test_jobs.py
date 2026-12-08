@@ -52,3 +52,59 @@ async def test_shutdown_recovers_queued_jobs(settings, store):
     await jobs.shutdown()
     assert store.job(100)["status"] == "interrupted"
     assert store.job(101)["status"] == "interrupted"
+
+
+async def test_cancel_is_not_overwritten_by_a_late_provider_result(settings, store):
+    entered = asyncio.Event()
+
+    class LateRuntime:
+        async def run(self, user_id, chat_id, job_id, text):
+            entered.set()
+            try:
+                await asyncio.Future()
+            except asyncio.CancelledError:
+                return "late result"
+
+    jobs = Jobs(settings, store, LateRuntime())
+    jobs.start()
+    try:
+        jobs.submit(100, 1, 5, "first")
+        await asyncio.wait_for(entered.wait(), 2)
+        jobs.cancel(100, 1, 5)
+        await asyncio.wait_for(jobs.queue.join(), 2)
+        assert store.job(100)["status"] == "cancelled"
+        assert "late result" not in [m["text"] for m in store.pending_messages()]
+    finally:
+        await jobs.shutdown()
+
+
+async def test_busy_conversation_does_not_block_another_conversation(settings, store):
+    first_started, other_started, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    started = []
+
+    class Runtime:
+        async def run(self, user_id, chat_id, job_id, text):
+            started.append(job_id)
+            if job_id == 100:
+                first_started.set()
+                await release.wait()
+            if job_id == 102:
+                other_started.set()
+            return text
+
+    settings.max_parallel_tasks = 2
+    jobs = Jobs(settings, store, Runtime())
+    jobs.start()
+    try:
+        jobs.submit(100, 1, 5, "first")
+        await asyncio.wait_for(first_started.wait(), 2)
+        jobs.submit(101, 1, 5, "same conversation")
+        jobs.submit(102, 1, 6, "another conversation")
+        await asyncio.wait_for(other_started.wait(), 2)
+        assert started == [100, 102]
+        release.set()
+        await asyncio.wait_for(jobs.queue.join(), 2)
+        assert started == [100, 102, 101]
+    finally:
+        release.set()
+        await jobs.shutdown()

@@ -49,12 +49,16 @@ async def bounded_process(
     except FileNotFoundError as exc:
         raise BotError("Відсутній виконуваний файл для ізоляції процесу.") from exc
 
+    output_exceeded = asyncio.Event()
+
     async def read_limited(stream: asyncio.StreamReader) -> bytes:
         chunks = bytearray()
         while chunk := await stream.read(8192):
-            chunks.extend(chunk)
-            if len(chunks) > MAX_OUTPUT_BYTES:
-                raise BotError("Розширення перевищило ліміт виводу.")
+            remaining = MAX_OUTPUT_BYTES - len(chunks)
+            chunks.extend(chunk[:remaining])
+            if len(chunk) > remaining:
+                # Keep draining until cleanup stops the process; wait() can depend on EOF.
+                output_exceeded.set()
         return bytes(chunks)
 
     async def monitor_memory() -> None:
@@ -76,27 +80,41 @@ async def bounded_process(
 
     async def communicate() -> tuple[bytes, bytes]:
         assert process.stdin and process.stdout and process.stderr
-        process.stdin.write(input_data)
-        await process.stdin.drain()
-        process.stdin.close()
-        output, error = await asyncio.gather(
+
+        async def write_input() -> None:
+            assert process.stdin
+            try:
+                process.stdin.write(input_data)
+                await process.stdin.drain()
+            except (BrokenPipeError, ConnectionResetError):
+                pass  # The child exited early. Report its exit code and captured stderr.
+            finally:
+                process.stdin.close()
+
+        output, error, _ = await asyncio.gather(
             read_limited(process.stdout),
             read_limited(process.stderr),
+            write_input(),
         )
         await process.wait()
         return output, error
 
     monitor = asyncio.create_task(monitor_memory())
     communication = asyncio.create_task(communicate())
+    overflow = asyncio.create_task(output_exceeded.wait())
     try:
         async with asyncio.timeout(timeout_seconds):
             done, _ = await asyncio.wait(
-                [monitor, communication],
+                [monitor, communication, overflow],
                 return_when=asyncio.FIRST_COMPLETED,
             )
             if monitor in done:
                 await monitor
-            output, error = await communication
+            if output_exceeded.is_set():
+                raise BotError("Розширення перевищило ліміт виводу.")
+            output, error = await asyncio.shield(communication)
+            if output_exceeded.is_set():
+                raise BotError("Розширення перевищило ліміт виводу.")
         if process.returncode:
             raise BotError(
                 f"Ізольована операція не вдалася (код {process.returncode}): "
@@ -110,9 +128,9 @@ async def bounded_process(
             except ProcessLookupError:
                 pass  # The process may have exited between polling and termination.
             await process.wait()
-        for task in (monitor, communication):
+        for task in (monitor, communication, overflow):
             task.cancel()
-        await asyncio.gather(monitor, communication, return_exceptions=True)
+        await asyncio.gather(monitor, communication, overflow, return_exceptions=True)
 
 
 class Sandbox:

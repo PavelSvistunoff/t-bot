@@ -18,7 +18,10 @@ class Ollama:
             async with asyncio.timeout(self.timeout_seconds):
                 response = await self.client.request(method, path, **kwargs)
             response.raise_for_status()
-            return response.json()
+            data = response.json()
+            if not isinstance(data, dict):
+                raise ValueError("Ollama response is not an object")
+            return data
         except (httpx.HTTPError, ValueError, TimeoutError) as exc:
             raise BotError(
                 "Ollama не відповідає або відхилила запит. "
@@ -27,14 +30,25 @@ class Ollama:
 
     async def models(self) -> list[str]:
         data = await self.request("GET", "/api/tags")
-        return [model["name"] for model in data.get("models", [])]
+        models = data.get("models")
+        if not isinstance(models, list) or any(
+            not isinstance(model, dict) or not isinstance(model.get("name"), str)
+            for model in models
+        ):
+            raise BotError("Ollama повернула некоректний список моделей.")
+        return [model["name"] for model in models]
 
     async def require_model(self, model: str) -> None:
         models = await self.models()
         if model not in models:
             raise BotError(f"Модель {model} відсутня. Виконайте ollama pull {model} або /models.")
         info = await self.request("POST", "/api/show", json={"model": model})
-        if "completion" not in info.get("capabilities", ["completion"]):
+        capabilities = info.get("capabilities", ["completion"])
+        if not isinstance(capabilities, list) or any(
+            not isinstance(capability, str) for capability in capabilities
+        ):
+            raise BotError("Ollama повернула некоректний список можливостей моделі.")
+        if "completion" not in capabilities:
             raise BotError("Ця модель призначена для embeddings, а не діалогу.")
 
     async def generate(
@@ -58,8 +72,9 @@ class Ollama:
                 "options": {"temperature": 0.1, "num_ctx": 16384, "num_predict": max_output_tokens},
             },
         )
-        content = data.get("message", {}).get("content", "")
-        if not content.strip():
+        message = data.get("message")
+        content = message.get("content") if isinstance(message, dict) else None
+        if not isinstance(content, str) or not content.strip():
             raise BotError(
                 "Модель не повернула код. Виберіть іншу модель або збільште ліміт генерації."
             )

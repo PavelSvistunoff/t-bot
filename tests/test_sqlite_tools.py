@@ -212,3 +212,14 @@ def test_truncated_returning_still_commits_all_changes(workbench):
     result = workbench.execute_sql("returning.db", "DELETE FROM t RETURNING x", max_rows=1)
     assert result["truncated"] and result["affected_rows"] == 3
     assert workbench.execute_sql("returning.db", "SELECT COUNT(*) FROM t")["rows"] == [[0]]
+
+
+def test_omitted_row_count_respects_the_configured_cap(settings):
+    from t_bot.sqlite_tools import SQLiteTools
+
+    tools = SQLiteTools(settings.data_dir, settings.data_dir / "test-db", 1, 2)
+    tools.create_database("small.db")
+    query = "SELECT 1 UNION ALL SELECT 2 UNION ALL SELECT 3"
+    result = tools.execute_sql("small.db", query)
+    assert result["rows"] == [[1], [2]]
+    assert result["truncated"]
