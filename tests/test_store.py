@@ -7,7 +7,7 @@ from t_bot.config import Settings
 from t_bot.errors import BotError
 
 
-def test_config_requires_explicit_access(settings):
+def test_config_validates_credentials_and_allowlist(settings):
     settings.require_telegram()
     with pytest.raises(BotError):
         settings.authorize(99)
@@ -54,29 +54,19 @@ def test_nested_transaction_is_atomic(store):
 
 
 @pytest.mark.parametrize("value", [None, "", "   ", "[]"])
-def test_empty_allowed_users_rejects_access_until_explicitly_enabled(value, monkeypatch):
-    monkeypatch.delenv("ALLOW_OPEN_ACCESS", raising=False)
+def test_empty_allowed_users_enables_open_mode(value, monkeypatch):
     if value is None:
         monkeypatch.delenv("ALLOWED_USER_IDS", raising=False)
     else:
         monkeypatch.setenv("ALLOWED_USER_IDS", value)
     settings = Settings(_env_file=None, telegram_bot_token="123:test")
     assert settings.allowed_user_ids == set()
-    assert not settings.allows(99)
-    with pytest.raises(BotError, match="ALLOWED_USER_IDS"):
-        settings.require_telegram()
-    with pytest.raises(BotError):
-        settings.authorize(99)
-
-    monkeypatch.setenv("ALLOW_OPEN_ACCESS", "true")
-    open_settings = Settings(_env_file=None, telegram_bot_token="123:test")
-    open_settings.require_telegram()
-    open_settings.authorize(99)
+    settings.require_telegram()
+    settings.authorize(99)
 
 
 def test_nonempty_allowed_users_environment_still_restricts_access(monkeypatch):
     monkeypatch.setenv("ALLOWED_USER_IDS", "[1, 2]")
-    monkeypatch.setenv("ALLOW_OPEN_ACCESS", "true")
     settings = Settings(_env_file=None)
     settings.authorize(2)
     with pytest.raises(BotError):

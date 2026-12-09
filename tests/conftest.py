@@ -17,7 +17,6 @@ def settings(tmp_path: Path) -> Settings:
     config = Settings(
         _env_file=None,
         allowed_user_ids={1},
-        allow_open_access=True,  # Legacy open-mode scenarios explicitly clear the allowlist.
         telegram_bot_token="123:test",
         data_dir=tmp_path / "data",
         extensions_dir=tmp_path / "extensions",

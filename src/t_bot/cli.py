@@ -43,15 +43,8 @@ async def doctor(settings: Settings) -> int:
     print(
         "Telegram config:", "set (getMe перевіряється під час запуску)" if configured else "missing"
     )
-    telegram_ready = configured
     if configured and not settings.allowed_user_ids:
-        if settings.allow_open_access:
-            print(
-                "Увага: порожній ALLOWED_USER_IDS відкриває доступ усім (ALLOW_OPEN_ACCESS=true)."
-            )
-        else:
-            telegram_ready = False
-            print("Доступ вимкнено: порожній ALLOWED_USER_IDS. Додайте ID довірених операторів.")
+        print("Увага: порожній ALLOWED_USER_IDS відкриває доступ усім.")
 
     isolated = await Sandbox(settings).ready()
     print("OS sandbox:", "OK" if isolated else "UNAVAILABLE (extensions disabled)")
@@ -71,7 +64,7 @@ async def doctor(settings: Settings) -> int:
             print("Default model:", exc)
             return 1
         print("Default model: OK")
-        return 0 if isolated and telegram_ready else 1
+        return 0 if isolated and configured else 1
     finally:
         await ollama.close()
 
