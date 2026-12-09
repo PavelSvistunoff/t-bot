@@ -8,6 +8,7 @@ def test_structured_log_uses_record_time_and_ignores_unserializable_extra():
     record = logging.LogRecord("tests", logging.WARNING, "", 0, "operation.failed", (), None)
     record.created = 0
     record.job_id = 42
+    record.outbox_id = 100
     record.error_type = "ValueError"
     record.agent_id = object()
     record.secret = "not included"
@@ -17,5 +18,6 @@ def test_structured_log_uses_record_time_and_ignores_unserializable_extra():
         "logger": "tests",
         "event": "operation.failed",
         "job_id": 42,
+        "outbox_id": 100,
         "error_type": "ValueError",
     }

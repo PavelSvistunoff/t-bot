@@ -101,6 +101,7 @@ class TelegramAdapter:
         self.sending = True
         self._outbox_resume_at = 0.0
         self._outbox_backoff = 0.0
+        self._outbox_receipt: tuple[int, int, bool] | None = None
         self.screen_capture = ScreenCapture(
             settings.screenshot_timeout_seconds,
             settings.screenshot_max_bytes,
@@ -330,9 +331,29 @@ class TelegramAdapter:
         self._outbox_backoff = min(30.0, max(1.0, self._outbox_backoff * 2))
         self._outbox_resume_at = monotonic() + self._outbox_backoff
 
+    def _persist_outbox_receipt(self) -> None:
+        if self._outbox_receipt is not None:
+            message_id, next_part, complete = self._outbox_receipt
+            self.store.record_outbox_progress(message_id, next_part, complete=complete)
+            self._outbox_receipt = None
+            self._outbox_backoff = 0.0
+
+    def _log_outbox_storage_error(self, error: sqlite3.Error) -> None:
+        receipt = self._outbox_receipt
+        logger.error(
+            "telegram.outbox_storage_failed",
+            extra={
+                "outbox_id": receipt[0] if receipt else None,
+                "error_type": type(error).__name__,
+            },
+        )
+
     async def flush(self) -> None:
         if monotonic() < self._outbox_resume_at:
             return
+        # The API may have accepted a chunk even if SQLite could not save its cursor.
+        # Retry that write before sending more text in this process.
+        self._persist_outbox_receipt()
         for message in self.store.pending_messages():
             parts = chunks(message["text"])
             try:
@@ -340,10 +361,8 @@ class TelegramAdapter:
                     await self.application.bot.send_message(
                         chat_id=message["chat_id"], text=parts[index]
                     )
-                    self.store.record_outbox_progress(
-                        message["id"], index + 1, complete=index + 1 == len(parts)
-                    )
-                    self._outbox_backoff = 0.0
+                    self._outbox_receipt = (message["id"], index + 1, index + 1 == len(parts))
+                    self._persist_outbox_receipt()
             except RetryAfter as exc:
                 seconds = exc.retry_after
                 delay = seconds.total_seconds() if hasattr(seconds, "total_seconds") else seconds
@@ -372,9 +391,7 @@ class TelegramAdapter:
                 await self.flush()
             except sqlite3.Error as exc:
                 self.defer_outbox()
-                logger.error(
-                    "telegram.outbox_storage_failed", extra={"error_type": type(exc).__name__}
-                )
+                self._log_outbox_storage_error(exc)
             await asyncio.sleep(0.5)
 
     async def start(self) -> None:
@@ -399,8 +416,12 @@ class TelegramAdapter:
         try:
             if self.initialized:
                 async with asyncio.timeout(5):
+                    # Give an already-confirmed chunk one last chance to save, even in backoff.
+                    self._persist_outbox_receipt()
                     await self.flush()
         except TimeoutError:
             pass  # Undelivered messages remain durable for next startup.
+        except sqlite3.Error as exc:
+            self._log_outbox_storage_error(exc)
         finally:
             await self.application.shutdown()

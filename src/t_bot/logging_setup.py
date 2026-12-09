@@ -13,6 +13,7 @@ class JsonFormatter(logging.Formatter):
         }
         for key in (
             "job_id",
+            "outbox_id",
             "user_id",
             "chat_id",
             "session_id",

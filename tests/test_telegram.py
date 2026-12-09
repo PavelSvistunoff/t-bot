@@ -1,3 +1,4 @@
+import sqlite3
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -213,3 +214,70 @@ async def test_network_outage_backoff_grows_then_resets(outbox_adapter, store, m
     assert send.await_count == 3
     assert store.pending_messages() == []
     assert outbox_adapter._outbox_backoff == 0
+
+
+async def test_confirmed_chunk_is_not_resent_after_sqlite_recovers(
+    outbox_adapter, store, monkeypatch
+):
+    store.notify(5, "а" * 3500 + "далі")
+    record_progress = store.record_outbox_progress
+    errors_left = 2
+
+    def record_or_fail(message_id, next_part, *, complete):
+        nonlocal errors_left
+        if errors_left:
+            errors_left -= 1
+            raise sqlite3.OperationalError("temporary failure")
+        record_progress(message_id, next_part, complete=complete)
+
+    monkeypatch.setattr(store, "record_outbox_progress", record_or_fail)
+    send = outbox_adapter.application.bot.send_message
+    for _ in range(2):
+        with pytest.raises(sqlite3.OperationalError):
+            await outbox_adapter.flush()
+        send.assert_awaited_once_with(chat_id=5, text="а" * 3500)
+        assert store.pending_messages()[0]["next_part"] == 0
+    await outbox_adapter.flush()
+    assert [call.kwargs["text"] for call in send.await_args_list] == ["а" * 3500, "далі"]
+    assert store.pending_messages() == []
+
+
+async def test_close_persists_confirmed_chunk_despite_backoff(outbox_adapter, store, monkeypatch):
+    store.notify(5, "доставлено")
+    record_progress = store.record_outbox_progress
+    fail = True
+
+    def record_or_fail(message_id, next_part, *, complete):
+        if fail:
+            raise sqlite3.OperationalError("temporary failure")
+        record_progress(message_id, next_part, complete=complete)
+
+    monkeypatch.setattr(store, "record_outbox_progress", record_or_fail)
+    monkeypatch.setattr("t_bot.telegram.monotonic", lambda: 100.0)
+    with pytest.raises(sqlite3.OperationalError):
+        await outbox_adapter.flush()
+    outbox_adapter.defer_outbox()
+    fail = False
+    outbox_adapter.initialized = True
+    outbox_adapter.application.shutdown = AsyncMock()
+    await outbox_adapter.close()
+    outbox_adapter.application.shutdown.assert_awaited_once_with()
+    outbox_adapter.application.bot.send_message.assert_awaited_once_with(
+        chat_id=5, text="доставлено"
+    )
+    assert store.pending_messages() == []
+
+
+async def test_close_still_shuts_down_on_outbox_storage_error(
+    outbox_adapter, store, monkeypatch, caplog
+):
+    def unavailable():
+        raise sqlite3.OperationalError("storage details not for logs")
+
+    monkeypatch.setattr(store, "pending_messages", unavailable)
+    outbox_adapter.initialized = True
+    outbox_adapter.application.shutdown = AsyncMock()
+    await outbox_adapter.close()
+    outbox_adapter.application.shutdown.assert_awaited_once_with()
+    assert any(record.message == "telegram.outbox_storage_failed" for record in caplog.records)
+    assert "storage details not for logs" not in caplog.text
