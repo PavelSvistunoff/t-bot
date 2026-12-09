@@ -6,7 +6,7 @@ import sys
 import time
 from collections import deque
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from pathlib import Path
 
 from t_bot.config import Settings
@@ -32,13 +32,28 @@ def process_lock(path: Path) -> Iterator[None]:
             fcntl.flock(handle, fcntl.LOCK_UN)
 
 
+@contextmanager
+def termination_signals(stop: asyncio.Event) -> Iterator[None]:
+    """Own CLI signal registrations for one run, including interrupted startup."""
+    loop = asyncio.get_running_loop()
+    registered = []
+    try:
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            previous = signal.getsignal(sig)
+            loop.add_signal_handler(sig, stop.set)
+            registered.append((sig, previous))
+        yield
+    finally:
+        for sig, previous in reversed(registered):
+            loop.remove_signal_handler(sig)
+            if previous is not None:
+                signal.signal(sig, previous)
+
+
 async def supervise(settings: Settings) -> int:
     stop = asyncio.Event()
-    loop = asyncio.get_running_loop()
-    for sig in (signal.SIGINT, signal.SIGTERM):
-        loop.add_signal_handler(sig, stop.set)
     failures: deque[float] = deque()
-    with process_lock(settings.data_dir / "supervisor.lock"):
+    with process_lock(settings.data_dir / "supervisor.lock"), termination_signals(stop):
         while not stop.is_set():
             environment = os.environ.copy()
             environment["T_BOT_SUPERVISED"] = "1"
@@ -68,12 +83,17 @@ async def supervise(settings: Settings) -> int:
                 if len(failures) >= 5:
                     from t_bot.store import Store
 
-                    store = Store(settings.data_dir / "state.sqlite3")
-                    pending = store.get("restart_pending")
-                    if pending:
-                        store.notify(pending["chat_id"], "Перезапуск не вдався: перевірте журнали.")
-                    store.set("worker_state", {"ready": False, "reason": "restart_limit"})
-                    store.close()
+                    with (
+                        closing(Store(settings.data_dir / "state.sqlite3")) as store,
+                        store.transaction(),
+                    ):
+                        pending = store.get("restart_pending")
+                        if pending:
+                            store.notify(
+                                pending["chat_id"], "Перезапуск не вдався: перевірте журнали."
+                            )
+                            store.set("restart_pending", None)
+                        store.set("worker_state", {"ready": False, "reason": "restart_limit"})
                     return 1
                 # Backoff also bounds repeated requested restarts after early startup failures.
                 try:

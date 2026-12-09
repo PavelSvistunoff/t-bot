@@ -141,11 +141,13 @@ def validate_url(url: str) -> str:
             or not parsed.hostname
             or parsed.username is not None
             or parsed.password is not None
-            or any(ord(char) < 32 for char in url)
+            or any(ord(char) < 32 or ord(char) == 127 for char in url)
+            or any(char.isspace() for char in parsed.netloc)
         ):
             raise ValueError("Invalid URL")
-        _ = parsed.port
-    except ValueError as exc:
+        if parsed.port == 0 or not httpx.URL(url).host:
+            raise ValueError("Invalid URL")
+    except (ValueError, httpx.InvalidURL) as exc:
         raise BotError(
             "Укажіть коректний HTTP/HTTPS URL без логіна та пароля, до 4096 символів."
         ) from exc
@@ -183,13 +185,14 @@ class WebpageReader:
                                     raise BotError(
                                         "Сторінка має забагато або некоректні перенаправлення."
                                     )
-                                current = validate_url(
-                                    str(response.url.join(response.headers["location"]))
-                                )
+                                location = response.headers["location"]
+                                if not location.strip() or len(location) > 4096:
+                                    raise BotError("Сторінка має некоректне перенаправлення.")
+                                current = validate_url(str(response.url.join(location)))
                                 continue
                             response.raise_for_status()
                             if (
-                                response.headers.get("content-encoding", "identity").lower()
+                                response.headers.get("content-encoding", "identity").strip().lower()
                                 != "identity"
                             ):
                                 raise BotError("Стиснуті відповіді вебсторінок не підтримуються.")
@@ -209,7 +212,7 @@ class WebpageReader:
                                     "PDF та інші файли не читаються."
                                 )
                             body = bytearray()
-                            async for chunk in response.aiter_bytes(chunk_size=8192):
+                            async for chunk in response.aiter_bytes():
                                 if len(body) + len(chunk) > self.max_bytes:
                                     raise BotError("Вебсторінка перевищує WEBPAGE_MAX_BYTES.")
                                 body.extend(chunk)

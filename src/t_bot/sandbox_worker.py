@@ -294,7 +294,6 @@ async def run(request: dict) -> dict:
         raise ValueError("Tool must have one annotated dict argument")
     if signature.return_annotation is inspect.Signature.empty or not inspect.getdoc(function):
         raise ValueError("Tool needs return annotation and docstring")
-    jsonschema.Draft202012Validator.check_schema(manifest["input_schema"])
     payload = manifest["example"] if request["action"] == "validate" else request["payload"]
     jsonschema.validate(payload, manifest["input_schema"])
     result = function(payload)

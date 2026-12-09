@@ -62,18 +62,21 @@ class Store:
         self.transaction_depth += 1
         try:
             yield self.connection
-        except BaseException:
-            if depth:
-                self.connection.execute(f"ROLLBACK TO {savepoint}")
-                self.connection.execute(f"RELEASE {savepoint}")
-            else:
-                self.connection.rollback()
-            raise
-        else:
             if depth:
                 self.connection.execute(f"RELEASE {savepoint}")
             else:
                 self.connection.commit()
+        except BaseException as error:
+            try:
+                if self.connection.in_transaction:
+                    if depth:
+                        self.connection.execute(f"ROLLBACK TO {savepoint}")
+                        self.connection.execute(f"RELEASE {savepoint}")
+                    else:
+                        self.connection.rollback()
+            except sqlite3.Error as rollback_error:
+                error.add_note(f"SQLite rollback also failed: {type(rollback_error).__name__}")
+            raise
         finally:
             self.transaction_depth -= 1
 
@@ -132,6 +135,21 @@ class Store:
             is not None
         )
 
+    def begin_job(self, job_id: int) -> dict | None:
+        """Claim one queued job and add its start notice in the same transaction."""
+        with self.transaction() as db:
+            row = db.execute(
+                "UPDATE jobs SET status='running' WHERE id=? AND status='queued' RETURNING *",
+                (job_id,),
+            ).fetchone()
+            if row is None:
+                return None
+            db.execute(
+                "INSERT INTO outbox(chat_id,text) VALUES (?,?)",
+                (row["chat_id"], f"Виконую задачу {job_id}…"),
+            )
+            return dict(row)
+
     def finish(self, job_id: int, status: str, result: str) -> bool:
         with self.transaction() as db:
             row = db.execute(
@@ -145,13 +163,14 @@ class Store:
             return True
 
     def recover(self) -> None:
-        rows = self.connection.execute(
-            "SELECT id FROM jobs WHERE status IN ('queued','running')"
-        ).fetchall()
-        for row in rows:
-            self.finish(
-                row[0], "interrupted", f"Задачу {row[0]} перервано. Надішліть запит повторно."
-            )
+        """Atomically interrupt unfinished jobs without executing provider calls again."""
+        with self.transaction() as db:
+            rows = db.execute(
+                "UPDATE jobs SET status='interrupted', "
+                "result='Задачу ' || id || ' перервано. Надішліть запит повторно.' "
+                "WHERE status IN ('queued','running') RETURNING chat_id,result"
+            ).fetchall()
+            db.executemany("INSERT INTO outbox(chat_id,text) VALUES (?,?)", rows)
 
     def notify(self, chat_id: int, text: str) -> None:
         with self.transaction() as db:

@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import stat
 import tempfile
 from pathlib import Path
@@ -165,8 +166,10 @@ class Extensions:
                 for node in tree.body
             ):
                 raise ValueError("Entrypoint must be a top-level function")
-            jsonschema.Draft202012Validator.check_schema(manifest.input_schema)
-            jsonschema.Draft202012Validator.check_schema(manifest.output_schema)
+            for schema in (manifest.input_schema, manifest.output_schema):
+                # Match jsonschema.validate (used by both host and worker) rather than
+                # applying the newest metaschema to a contract written in another draft.
+                jsonschema.validators.validator_for(schema).check_schema(schema)
             (directory / "extension.py").write_text(source)
             return await self.sandbox.execute(
                 directory,
@@ -209,15 +212,32 @@ class Extensions:
                 if tests:
                     (staging / "tests.py").write_text(tests)
                 (staging / "manifest.json").write_text(manifest.model_dump_json(indent=2))
-                await asyncio.to_thread(staging.rename, target)
+                self.publish_staged(record, staging, target, user_id)
+            return record
+
+    def publish_staged(
+        self, record: ExtensionRecord, staging: Path, target: Path, user_id: int
+    ) -> None:
+        """Publish a validated build without yielding between file and registry changes."""
+        manifest = record.manifest
+        published = False
+        try:
             with self.store.transaction() as db:
+                if target.exists() or target.is_symlink():
+                    raise BotError("Версія вже існує.")
+                staging.rename(target)
+                published = True
                 db.execute("UPDATE extensions SET active=0 WHERE id=?", (manifest.id,))
                 db.execute(
                     "INSERT INTO extensions(id,version,manifest,active) VALUES (?,?,?,1)",
                     (manifest.id, manifest.version, record.model_dump_json()),
                 )
-            self.store.audit(user_id, "extension.install", f"{manifest.id}:{manifest.version}")
-            return record
+                self.store.audit(user_id, "extension.install", f"{manifest.id}:{manifest.version}")
+        except BaseException:
+            if published:
+                # The previous build remains active after rollback. Remove only our build.
+                shutil.rmtree(target)
+            raise
 
     async def invoke(self, record: ExtensionRecord, payload: dict, user_id: int) -> dict:
         self.settings.authorize(user_id)
@@ -263,6 +283,7 @@ class Extensions:
                         "UPDATE extensions SET active=1 WHERE id=? AND version=?",
                         (extension_id, version),
                     )
+                    self.store.audit(user_id, "extension." + action, extension_id)
             elif action in {"disable", "delete"}:
                 if not any(r.manifest.id == extension_id for r in self.records(active_only=False)):
                     raise BotError("Розширення не знайдено.")
@@ -271,9 +292,9 @@ class Extensions:
                     db.execute("UPDATE extensions SET active=0 WHERE id=?", (extension_id,))
                     if action == "delete":
                         db.execute("UPDATE extensions SET deleted=1 WHERE id=?", (extension_id,))
+                    self.store.audit(user_id, "extension." + action, extension_id)
             else:
                 raise BotError("Невідома операція з розширенням.")
-            self.store.audit(user_id, "extension." + action, extension_id)
             return f"{extension_id}: {action}; застосовується з наступного повідомлення."
 
     async def create(

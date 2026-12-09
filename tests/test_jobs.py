@@ -1,4 +1,5 @@
 import asyncio
+import sqlite3
 
 import pytest
 
@@ -120,3 +121,33 @@ async def test_cancelling_a_queued_job_releases_capacity_immediately(settings, s
     assert jobs.queue.empty()
     assert jobs.submit(101, 1, 5, "second")
     assert store.job(100)["status"] == "cancelled"
+
+
+async def test_worker_retries_transient_claim_and_keeps_processing(settings, store, monkeypatch):
+    runtime = RecordingRuntime()
+    runtime.release.set()
+    real_claim = store.begin_job
+    attempts = []
+
+    def claim(job_id):
+        attempts.append(job_id)
+        if len(attempts) == 1:
+            error = sqlite3.OperationalError("temporarily busy")
+            error.sqlite_errorcode = sqlite3.SQLITE_BUSY
+            raise error
+        return real_claim(job_id)
+
+    monkeypatch.setattr(store, "begin_job", claim)
+    settings.max_parallel_tasks = 1
+    jobs = Jobs(settings, store, runtime)
+    jobs.start()
+    try:
+        jobs.submit(100, 1, 5, "test")
+        jobs.submit(101, 1, 5, "next")
+        await asyncio.wait_for(jobs.queue.join(), 2)
+        assert attempts == [100, 100, 101]
+        assert runtime.started == [100, 101]
+        assert store.job(100)["status"] == "done"
+        assert store.job(101)["status"] == "done"
+    finally:
+        await jobs.shutdown()

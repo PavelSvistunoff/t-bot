@@ -1,6 +1,5 @@
 """Public web search with bounded inputs and provider-independent results."""
 
-from urllib.parse import urlsplit
 from xml.etree import ElementTree
 
 import httpx
@@ -8,6 +7,7 @@ from ddgs import DDGS
 from ddgs.exceptions import DDGSException
 
 from t_bot.errors import BotError
+from t_bot.webpage import validate_url
 
 
 class WebSearch:
@@ -53,10 +53,13 @@ class WebSearch:
                     "GET", "https://www.bing.com/search", params={"q": query, "format": "rss"}
                 ) as response:
                     response.raise_for_status()
-                    if response.headers.get("content-encoding", "identity").lower() != "identity":
+                    if (
+                        response.headers.get("content-encoding", "identity").strip().lower()
+                        != "identity"
+                    ):
                         raise BotError("Пошуковий сервіс повернув стиснуту відповідь.")
                     body = bytearray()
-                    for chunk in response.iter_bytes(chunk_size=8192):
+                    for chunk in response.iter_bytes():
                         if len(body) + len(chunk) > 262144:
                             raise BotError("Web-пошук повернув завелику відповідь.")
                         body.extend(chunk)
@@ -84,25 +87,24 @@ class WebSearch:
     @staticmethod
     def _normalize(results: list[dict], max_results: int) -> list[dict]:
         normalized = []
+        seen: set[str] = set()
         for result in results:
             if not isinstance(result, dict):
                 continue
-            url = str(result.get("href", ""))
-            try:
-                parsed = urlsplit(url)
-                if (
-                    parsed.scheme not in {"http", "https"}
-                    or not parsed.hostname
-                    or parsed.username is not None
-                    or parsed.password is not None
-                ):
-                    continue
-            except ValueError:
+            reference = result.get("href")
+            if not isinstance(reference, str):
                 continue
+            try:
+                url = validate_url(reference)
+            except BotError:
+                continue
+            if len(url) > 2000 or url in seen:
+                continue
+            seen.add(url)
             normalized.append(
                 {
                     "title": str(result.get("title", ""))[:300],
-                    "url": url[:2000],
+                    "url": url,
                     "snippet": str(result.get("body", ""))[:1000],
                 }
             )

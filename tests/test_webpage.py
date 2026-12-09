@@ -187,3 +187,15 @@ async def test_tool_authorization_errors_and_open_access(components, settings, m
         ] == "Не вдалося завантажити"
     finally:
         current_invocation.reset(token)
+
+
+async def test_blank_redirect_is_rejected_without_requesting_the_original_page_again(monkeypatch):
+    calls = []
+
+    def fetch(request):
+        calls.append(str(request.url))
+        return httpx.Response(302, headers={"location": " "})
+
+    with pytest.raises(BotError, match="некоректне перенаправлення"):
+        await reader(monkeypatch, fetch).read("https://example.com/start")
+    assert calls == ["https://example.com/start"]

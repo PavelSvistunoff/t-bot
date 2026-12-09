@@ -1,14 +1,23 @@
 import asyncio
+import json
 
 import httpx
 
 from t_bot.errors import BotError
 
+# /api/show can carry model metadata, but control-plane responses must remain finite.
+MAX_RESPONSE_BYTES = 8 * 1024 * 1024
+
 
 class Ollama:
     def __init__(self, base_url: str, timeout_seconds: int = 120):
         self.timeout_seconds = timeout_seconds
-        self.client = httpx.AsyncClient(base_url=base_url, timeout=timeout_seconds, trust_env=False)
+        self.client = httpx.AsyncClient(
+            base_url=base_url,
+            timeout=timeout_seconds,
+            trust_env=False,
+            headers={"Accept-Encoding": "identity"},
+        )
 
     async def close(self) -> None:
         await self.client.aclose()
@@ -16,13 +25,22 @@ class Ollama:
     async def request(self, method: str, path: str, **kwargs) -> dict:
         try:
             async with asyncio.timeout(self.timeout_seconds):
-                response = await self.client.request(method, path, **kwargs)
-            response.raise_for_status()
-            data = response.json()
-            if not isinstance(data, dict):
-                raise ValueError("Ollama response is not an object")
-            return data
-        except (httpx.HTTPError, ValueError, TimeoutError) as exc:
+                async with self.client.stream(method, path, **kwargs) as response:
+                    response.raise_for_status()
+                    if response.headers.get("content-encoding", "identity").strip().lower() != (
+                        "identity"
+                    ):
+                        raise BotError("Ollama повернула непідтримувану стиснуту відповідь.")
+                    body = bytearray()
+                    async for chunk in response.aiter_bytes():
+                        if len(body) + len(chunk) > MAX_RESPONSE_BYTES:
+                            raise BotError("Відповідь Ollama перевищує ліміт 8 МіБ.")
+                        body.extend(chunk)
+                data = await asyncio.to_thread(json.loads, body)
+                if not isinstance(data, dict):
+                    raise ValueError("Ollama response is not an object")
+                return data
+        except (httpx.HTTPError, ValueError, TimeoutError, RecursionError) as exc:
             raise BotError(
                 "Ollama не відповідає або відхилила запит. "
                 "Перевірте сервіс, модель і доступну пам’ять."

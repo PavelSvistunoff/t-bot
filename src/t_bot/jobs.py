@@ -1,5 +1,6 @@
 import asyncio
 import logging
+import sqlite3
 from collections import deque
 
 from t_bot.config import Settings
@@ -124,12 +125,9 @@ class Jobs:
         while True:
             job_id = await self.queue.get()
             try:
-                job = self.store.job(job_id)
-                if job["status"] != "queued":
+                job = await self.claim(job_id)
+                if job is None:
                     continue
-                with self.store.transaction() as db:
-                    db.execute("UPDATE jobs SET status='running' WHERE id=?", (job_id,))
-                    self.store.notify(job["chat_id"], f"Виконую задачу {job_id}…")
                 task = asyncio.create_task(self.execute(job))
                 self.running[job_id] = task
                 try:
@@ -140,8 +138,33 @@ class Jobs:
                         raise
                 finally:
                     self.running.pop(job_id, None)
+            except sqlite3.Error as exc:
+                logger.error(
+                    "job.storage_failed", extra={"job_id": job_id, "error_type": type(exc).__name__}
+                )
+                try:
+                    self.store.finish(
+                        job_id, "interrupted", f"Задачу {job_id} перервано через помилку сховища."
+                    )
+                except sqlite3.Error:
+                    # A subsequent startup recovery can terminate still-pending durable rows.
+                    logger.error("job.storage_recovery_failed", extra={"job_id": job_id})
             finally:
                 self.queue.task_done(job_id)
+
+    async def claim(self, job_id: int) -> dict | None:
+        for delay in (0.05, 0.15, None):
+            try:
+                return self.store.begin_job(job_id)
+            except sqlite3.OperationalError as exc:
+                code = getattr(exc, "sqlite_errorcode", 0)
+                if delay is None or (code & 0xFF) not in {
+                    sqlite3.SQLITE_BUSY,
+                    sqlite3.SQLITE_LOCKED,
+                }:
+                    raise
+                await asyncio.sleep(delay)
+        return None
 
     async def execute(self, job: dict) -> None:
         job_id = job["id"]

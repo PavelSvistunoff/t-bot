@@ -1,3 +1,5 @@
+import sqlite3
+
 import pytest
 from pydantic import ValidationError
 
@@ -159,3 +161,62 @@ def test_validation_copies_only_named_workspace_inputs(components, settings, tmp
     assert (temporary / "empty.txt").read_bytes() == b""
     (temporary / "input.txt").write_text("new")
     assert (settings.filesystem_root / "input.txt").read_text() == "fixture"
+
+
+async def test_install_failed_audit_rolls_back_registry_and_releases_version(
+    components, store, monkeypatch
+):
+    _, extensions, _, _ = components
+    previous = await extensions.install(manifest(), SOURCE, 1)
+
+    def unavailable(*args):
+        raise sqlite3.OperationalError("temporary store failure")
+
+    with monkeypatch.context() as failure:
+        failure.setattr(store, "audit", unavailable)
+        with pytest.raises(sqlite3.OperationalError, match="temporary store failure"):
+            await extensions.install(manifest(2), SOURCE, 1)
+
+    assert extensions.get("word_count") == previous
+    assert not extensions.directory(manifest(2)).exists()
+    assert extensions.next_version("word_count") == 2
+    replacement = await extensions.install(manifest(2), SOURCE, 1)
+    assert extensions.get("word_count") == replacement
+
+
+async def test_failed_management_audit_keeps_previous_active(components, store, monkeypatch):
+    _, extensions, _, _ = components
+    previous = await extensions.install(manifest(), SOURCE, 1)
+
+    def unavailable(*args):
+        raise sqlite3.OperationalError("temporary store failure")
+
+    monkeypatch.setattr(store, "audit", unavailable)
+    with pytest.raises(sqlite3.OperationalError, match="temporary store failure"):
+        await extensions.manage("word_count", "disable", 1)
+    assert extensions.get("word_count") == previous
+
+
+async def test_declared_schema_dialect_matches_install_and_invocation(components):
+    _, extensions, _, _ = components
+    contract = manifest().model_copy(
+        update={
+            "input_schema": {
+                "$schema": "http://json-schema.org/draft-04/schema#",
+                "type": "object",
+                "properties": {
+                    "value": {"type": "integer", "minimum": 0, "exclusiveMinimum": True}
+                },
+                "required": ["value"],
+            },
+            "example": {"value": 2},
+        }
+    )
+    source = '''def invoke(payload: dict) -> dict:
+    """Return the supported positive quantity."""
+    return {"quantity": payload["value"]}
+'''
+    record = await extensions.install(contract, source, 1)
+    assert await extensions.invoke(record, {"value": 5}, 1) == {"quantity": 5}
+    with pytest.raises(BotError, match="Некоректні аргументи"):
+        await extensions.invoke(record, {"value": 0}, 1)

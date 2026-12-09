@@ -1,3 +1,5 @@
+import sqlite3
+
 import pytest
 from pydantic import ValidationError
 
@@ -51,25 +53,30 @@ def test_nested_transaction_is_atomic(store):
     assert store.pending_messages() == []
 
 
-@pytest.mark.parametrize("value", ["", "   ", "[]"])
-def test_empty_allowed_users_environment_allows_everyone(value, monkeypatch):
-    monkeypatch.setenv("ALLOWED_USER_IDS", value)
+@pytest.mark.parametrize("value", [None, "", "   ", "[]"])
+def test_empty_allowed_users_rejects_access_until_explicitly_enabled(value, monkeypatch):
+    monkeypatch.delenv("ALLOW_OPEN_ACCESS", raising=False)
+    if value is None:
+        monkeypatch.delenv("ALLOWED_USER_IDS", raising=False)
+    else:
+        monkeypatch.setenv("ALLOWED_USER_IDS", value)
     settings = Settings(_env_file=None, telegram_bot_token="123:test")
-    settings.require_telegram()
-    settings.authorize(99)
     assert settings.allowed_user_ids == set()
-    assert settings.allows(99)
+    assert not settings.allows(99)
+    with pytest.raises(BotError, match="ALLOWED_USER_IDS"):
+        settings.require_telegram()
+    with pytest.raises(BotError):
+        settings.authorize(99)
 
-
-def test_unset_allowed_users_allows_everyone(monkeypatch):
-    monkeypatch.delenv("ALLOWED_USER_IDS", raising=False)
-    settings = Settings(_env_file=None, telegram_bot_token="123:test")
-    settings.require_telegram()
-    settings.authorize(99)
+    monkeypatch.setenv("ALLOW_OPEN_ACCESS", "true")
+    open_settings = Settings(_env_file=None, telegram_bot_token="123:test")
+    open_settings.require_telegram()
+    open_settings.authorize(99)
 
 
 def test_nonempty_allowed_users_environment_still_restricts_access(monkeypatch):
     monkeypatch.setenv("ALLOWED_USER_IDS", "[1, 2]")
+    monkeypatch.setenv("ALLOW_OPEN_ACCESS", "true")
     settings = Settings(_env_file=None)
     settings.authorize(2)
     with pytest.raises(BotError):
@@ -97,8 +104,6 @@ def test_dependencies_from_dotenv_and_explicit_list(tmp_path, monkeypatch):
 
 
 def test_migrate_legacy_outbox_without_losing_pending_records(tmp_path):
-    import sqlite3
-
     from t_bot.store import Store
 
     path = tmp_path / "legacy.sqlite3"
@@ -124,3 +129,29 @@ def test_migrate_legacy_outbox_without_losing_pending_records(tmp_path):
         ]
     finally:
         state.close()
+
+
+def test_failed_sqlite_commit_rolls_back_before_later_writes(store):
+    with store.transaction() as db:
+        db.execute("CREATE TABLE parent(id INTEGER PRIMARY KEY)")
+        db.execute(
+            "CREATE TABLE child(parent INTEGER REFERENCES parent(id) DEFERRABLE INITIALLY DEFERRED)"
+        )
+
+    with pytest.raises(sqlite3.IntegrityError):
+        with store.transaction() as db:
+            db.execute("INSERT INTO child VALUES (1)")
+            store.notify(5, "must roll back even if only commit fails")
+
+    assert not store.connection.in_transaction
+    assert store.pending_messages() == []
+    store.notify(5, "next transaction")
+    assert store.pending_messages()[0]["text"] == "next transaction"
+
+
+def test_job_claim_marks_running_and_enqueues_exactly_one_start_notice(store):
+    assert store.enqueue(100, 1, 5, "job")
+    assert store.begin_job(100)["status"] == "running"
+    assert store.begin_job(100) is None
+    assert store.begin_job(999) is None
+    assert [row["text"] for row in store.pending_messages()] == ["Виконую задачу 100…"]

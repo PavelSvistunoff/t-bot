@@ -1,22 +1,83 @@
 name: checks
-on: [push, pull_request]
+
+on: [push, pull_request, workflow_dispatch]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   checks:
-    runs-on: macos-latest
+    name: ${{ matrix.os }} / Python ${{ matrix.python-version }} / ${{ matrix.python-preference }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
-        python-preference: [only-system, only-managed]
+        include:
+          - os: macos-latest
+            python-version: '3.12'
+            python-preference: only-system
+          - os: macos-latest
+            python-version: '3.12'
+            python-preference: only-managed
+          # Ubuntu 22.04 permits real unprivileged namespaces with its stock
+          # policy; no privileged test execution or host-wide sysctl changes.
+          - os: ubuntu-22.04
+            python-version: '3.12'
+            python-preference: only-system
+          - os: ubuntu-22.04
+            python-version: '3.14'
+            python-preference: only-system
     env:
+      LITELLM_LOCAL_MODEL_COST_MAP: 'True'
+      UV_PYTHON: ${{ matrix.python-version }}
       UV_PYTHON_PREFERENCE: ${{ matrix.python-preference }}
+      UV_NO_PROGRESS: '1'
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v6
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          python-version: '3.12'
-      - uses: astral-sh/setup-uv@v6
-      - run: uv sync --frozen --python 3.12
-      - run: uv run ruff check src tests examples
-      - run: uv run ruff format --check src tests examples
-      - run: uv run mypy --no-incremental src
-      - run: uv run pytest -q -m 'not live'
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        if: matrix.python-preference == 'only-system'
+        with:
+          python-version: ${{ matrix.python-version }}
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: '0.13.12'
+          require-checksums: true
+          cache-dependency-glob: uv.lock
+          prune-cache: true
+          save-cache: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+      - name: Verify Linux sandbox availability
+        if: runner.os == 'Linux'
+        run: |
+          if ! command -v bwrap; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends bubblewrap
+          fi
+          bwrap --unshare-all --cap-drop ALL --ro-bind /usr /usr \
+            --ro-bind /lib /lib --ro-bind /lib64 /lib64 -- /usr/bin/true
+      - run: uv lock --check
+      - run: uv sync --locked
+      - run: uv run --no-sync ruff check src tests examples
+      - run: uv run --no-sync ruff format --check src tests examples
+      - run: uv run --no-sync mypy --no-incremental src
+      - run: uv run --no-sync pytest -q -m 'not live'
+
+      - name: Build distributions and smoke-test the installed wheel
+        if: runner.os == 'Linux' && matrix.python-version == '3.12'
+        run: |
+          uv build --no-sources --out-dir "$RUNNER_TEMP/tbot-dist"
+          uv export --locked --no-dev --no-emit-project --output-file "$RUNNER_TEMP/tbot-runtime.txt" > /dev/null
+          smoke="$RUNNER_TEMP/tbot-runtime"
+          uv venv --python 3.12 "$smoke"
+          uv pip sync --python "$smoke/bin/python" --require-hashes "$RUNNER_TEMP/tbot-runtime.txt"
+          uv pip install --python "$smoke/bin/python" --no-deps "$RUNNER_TEMP"/tbot-dist/*.whl
+          uv pip check --python "$smoke/bin/python"
+          cd "$RUNNER_TEMP"
+          "$smoke/bin/t-bot" --help
+          "$smoke/bin/python" -c "from t_bot.application import run_worker"

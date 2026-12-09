@@ -3,11 +3,14 @@
 import asyncio
 import hashlib
 import json
+import os
 import re
 import shutil
+import signal
 import sys
 import sysconfig
 import tempfile
+from contextlib import suppress
 from pathlib import Path
 
 from t_bot.config import Settings
@@ -126,21 +129,23 @@ async def bounded_process(
             )
         return output
     finally:
-        if process.returncode is None:
-            try:
-                process.kill()
-            except ProcessLookupError:
-                pass  # The process may have exited between polling and termination.
-            await process.wait()
+        # The operation owns a separate POSIX process group. Its children can still
+        # hold the pipe descriptors after the leader has exited.
+        with suppress(ProcessLookupError):
+            os.killpg(process.pid, signal.SIGKILL)
         for task in (monitor, communication, overflow):
             task.cancel()
         await asyncio.gather(monitor, communication, overflow, return_exceptions=True)
+        with suppress(TimeoutError):
+            await asyncio.wait_for(process.wait(), timeout=2)
 
 
 class Sandbox:
     def __init__(self, settings: Settings):
         self.settings = settings
         self.dependencies_dir = settings.data_dir / "dependencies"
+        if self.dependencies_dir.is_symlink():
+            raise BotError("Каталог кешу залежностей не може бути символічним посиланням.")
         self.dependencies_dir.mkdir(exist_ok=True, mode=0o700)
         self.provision_lock = asyncio.Lock()
         self.resolver = DependencyResolver(settings, self._dependency_process)
@@ -308,7 +313,11 @@ class Sandbox:
         self.resolver.check_allowed(dependencies)
         destination = self.dependency_path(dependencies)
         async with self.provision_lock:
+            if self.dependencies_dir.is_symlink() or destination.is_symlink():
+                raise BotError("Кеш залежностей не може містити символічний шлях монтування.")
             if destination.exists():
+                if not destination.is_dir():
+                    raise BotError("Кеш залежностей має бути звичайним каталогом.")
                 return
             if not dependencies:
                 destination.mkdir(mode=0o755)
@@ -336,12 +345,12 @@ class Sandbox:
                     ],
                     timeout_seconds=180,
                 )
-                await asyncio.to_thread(staging.rename, destination)
+                # Same-filesystem rename is the commit point; do not yield while publishing.
+                os.rename(staging, destination)
             except ImportError as exc:
                 raise BotError("Установіть pip у середовище: python -m ensurepip.") from exc
             finally:
-                if await asyncio.to_thread(staging.exists):
-                    shutil.rmtree(staging)
+                await asyncio.to_thread(shutil.rmtree, staging, ignore_errors=True)
 
     def seed_validation_workspace(self, root: Path, example: dict) -> None:
         """Stage only explicitly named examples, with no writable reference to real files."""

@@ -49,11 +49,21 @@ def test_cli_names_invalid_settings_without_exposing_credentials(monkeypatch, tm
 
 
 @pytest.mark.parametrize(
-    ("token", "allowed_users", "sandbox_ready", "models", "model_error", "exit_code"),
+    (
+        "token",
+        "allowed_users",
+        "open_access",
+        "sandbox_ready",
+        "models",
+        "model_error",
+        "exit_code",
+    ),
     [
-        ("123:test", {1}, True, ["gemma4:12b"], None, 0),
-        ("", {1}, False, BotError("HTTP details not public"), None, 1),
-        ("123:test", set(), True, ["other"], BotError("Модель відсутня."), 1),
+        ("123:test", {1}, False, True, ["gemma4:12b"], None, 0),
+        ("", {1}, False, False, BotError("HTTP details not public"), None, 1),
+        ("123:test", set(), True, True, ["other"], BotError("Модель відсутня."), 1),
+        ("123:test", set(), False, True, ["gemma4:12b"], None, 1),
+        ("123:test", set(), True, True, ["gemma4:12b"], None, 0),
     ],
 )
 async def test_doctor_reports_independent_checks(
@@ -62,6 +72,7 @@ async def test_doctor_reports_independent_checks(
     capsys,
     token,
     allowed_users,
+    open_access,
     sandbox_ready,
     models,
     model_error,
@@ -71,6 +82,7 @@ async def test_doctor_reports_independent_checks(
         update={
             "telegram_bot_token": type(settings.telegram_bot_token)(token),
             "allowed_user_ids": allowed_users,
+            "allow_open_access": open_access,
         }
     )
     sandbox = AsyncMock(return_value=sandbox_ready)
@@ -93,6 +105,7 @@ async def test_doctor_reports_independent_checks(
     assert ("OS sandbox: OK" if sandbox_ready else "OS sandbox: UNAVAILABLE") in out
     assert "HTTP details not public" not in out and "123:test" not in out
     assert ("порожній ALLOWED_USER_IDS" in out) == (bool(token) and not allowed_users)
+    assert ("Доступ вимкнено" in out) == (bool(token) and not allowed_users and not open_access)
     if isinstance(models, Exception):
         assert "Ollama: UNAVAILABLE" in out
         require.assert_not_awaited()

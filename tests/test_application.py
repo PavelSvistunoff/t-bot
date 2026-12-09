@@ -1,3 +1,5 @@
+import asyncio
+
 from t_bot.application import run_worker
 from t_bot.ollama import Ollama
 from t_bot.store import Store
@@ -8,14 +10,20 @@ from t_bot.telegram import TelegramAdapter
 async def test_worker_restart_recovers_pending_notification(settings, monkeypatch):
     monkeypatch.setenv("T_BOT_SUPERVISED", "1")
     starts = 0
+    active_stop = None
+    notify = Store.notify
+
+    def record_notification(store, chat_id, text):
+        notify(store, chat_id, text)
+        if active_stop and "Перезапуск завершено" in text:
+            active_stop.set()
 
     async def start(adapter):
-        nonlocal starts
+        nonlocal starts, active_stop
         starts += 1
+        active_stop = adapter.restart.stop
         if starts == 1:
             adapter.restart.request(1, 5, "integration")
-        else:
-            adapter.restart.stop.set()
 
     async def flush(adapter):
         return None
@@ -23,6 +31,7 @@ async def test_worker_restart_recovers_pending_notification(settings, monkeypatc
     async def require_model(client, model):
         return None
 
+    monkeypatch.setattr(Store, "notify", record_notification)
     monkeypatch.setattr(TelegramAdapter, "start", start)
     monkeypatch.setattr(TelegramAdapter, "flush", flush)
     monkeypatch.setattr(Ollama, "require_model", require_model)
@@ -81,3 +90,39 @@ async def test_worker_releases_resources_after_polling_cleanup_fails(settings, m
         assert store.get("worker_state")["ready"] is False
     finally:
         store.close()
+
+
+async def test_worker_stop_interrupts_model_readiness(settings, monkeypatch):
+    started = asyncio.Event()
+    finished = asyncio.Event()
+    stop = asyncio.Event()
+
+    async def start(adapter):
+        nonlocal stop
+        stop = adapter.restart.stop
+        assert adapter.store.get("worker_state")["ready"] is False
+
+    async def require_model(client, model):
+        started.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            finished.set()
+
+    async def flush(adapter):
+        return None
+
+    monkeypatch.setattr(TelegramAdapter, "start", start)
+    monkeypatch.setattr(TelegramAdapter, "flush", flush)
+    monkeypatch.setattr(Ollama, "require_model", require_model)
+    worker = asyncio.create_task(run_worker(settings))
+    try:
+        async with asyncio.timeout(5):
+            await started.wait()
+            stop.set()
+            assert await worker == 0
+    finally:
+        if not worker.done():
+            worker.cancel()
+            await asyncio.gather(worker, return_exceptions=True)
+    assert finished.is_set()

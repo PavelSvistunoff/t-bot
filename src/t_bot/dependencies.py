@@ -5,6 +5,7 @@ import json
 import re
 import sys
 import tempfile
+from collections import OrderedDict
 from collections.abc import Awaitable, Callable
 from pathlib import Path
 from urllib.parse import urlparse
@@ -29,10 +30,12 @@ def validate_requests(values: list[str]) -> list[str]:
 
 
 class DependencyResolver:
+    CACHE_CAPACITY = 256
+
     def __init__(self, settings: Settings, run: Callable[..., Awaitable[bytes]]):
         self.settings = settings
         self.run = run
-        self.cache: dict[tuple[str, ...], list[str]] = {}
+        self.cache: OrderedDict[tuple[str, ...], tuple[str, ...]] = OrderedDict()
         self.lock = asyncio.Lock()
 
     def check_allowed(self, packages: list[str]) -> None:
@@ -63,8 +66,10 @@ class DependencyResolver:
         async with self.lock:
             key = tuple(requests)
             if key in self.cache:
-                self.check_allowed(self.cache[key])
-                return list(self.cache[key])
+                pins = list(self.cache[key])
+                self.check_allowed(pins)
+                self.cache.move_to_end(key)
+                return pins
             try:
                 import pip
 
@@ -118,9 +123,13 @@ class DependencyResolver:
                         raise ValueError(
                             "Report differs from requested packages or pinned versions"
                         )
-                    self.cache[key] = pins
-                    self.cache[tuple(pins)] = pins
-                    return list(pins)
+                    frozen_pins = tuple(pins)
+                    for alias in (key, frozen_pins):
+                        self.cache[alias] = frozen_pins
+                        self.cache.move_to_end(alias)
+                    while len(self.cache) > self.CACHE_CAPACITY:
+                        self.cache.popitem(last=False)
+                    return pins
             except ImportError as exc:
                 raise BotError("Установіть pip у середовище бота.") from exc
             except (ValueError, KeyError, TypeError, OSError) as exc:

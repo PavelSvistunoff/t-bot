@@ -1,0 +1,50 @@
+name: dependency audit
+
+on:
+  push:
+    paths: [pyproject.toml, uv.lock, .github/workflows/dependency-audit.yml]
+  pull_request:
+    paths: [pyproject.toml, uv.lock, .github/workflows/dependency-audit.yml]
+  schedule:
+    - cron: '23 5 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  audit:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        platform: [x86_64-unknown-linux-gnu, aarch64-unknown-linux-gnu, x86_64-apple-darwin, aarch64-apple-darwin]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: '0.13.12'
+          require-checksums: true
+          enable-cache: false
+      - name: Audit locked runtime and development dependencies against OSV
+        env:
+          AUDIT_PLATFORM: ${{ matrix.platform }}
+        run: |
+          # The pinned uv exposes OSV scanning directly from uv.lock, without
+          # installing or executing project dependencies. Fail for any finding.
+          failures=0
+          for version in 3.12 3.13 3.14; do
+            echo "::group::Python $version / $AUDIT_PLATFORM"
+            if ! uv audit --locked --python-version "$version" --python-platform "$AUDIT_PLATFORM"; then
+              failures=1
+            fi
+            echo "::endgroup::"
+          done
+          exit "$failures"

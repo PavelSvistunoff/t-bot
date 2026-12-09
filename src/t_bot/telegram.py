@@ -1,6 +1,7 @@
 import asyncio
 import json
 import logging
+import sqlite3
 from time import monotonic
 
 from telegram import Bot, InputFile, Message, Update
@@ -30,18 +31,18 @@ logger = logging.getLogger(__name__)
 
 
 def chunks(text: str, limit: int = 3500) -> list[str]:
+    if limit < 2:
+        raise ValueError("Telegram chunk limit must be at least two UTF-16 code units")
     result: list[str] = []
-    current: list[str] = []
-    size = 0
-    for character in text:
-        width = len(character.encode("utf-16-le")) // 2
+    start = size = 0
+    for index, character in enumerate(text):
+        width = 2 if ord(character) > 0xFFFF else 1
         if size + width > limit:
-            result.append("".join(current))
-            current, size = [], 0
-        current.append(character)
+            result.append(text[start:index])
+            start, size = index, 0
         size += width
-    if current:
-        result.append("".join(current))
+    if start < len(text):
+        result.append(text[start:])
     return result or ["(порожня відповідь)"]
 
 
@@ -99,6 +100,7 @@ class TelegramAdapter:
         self.initialized = False
         self.sending = True
         self._outbox_resume_at = 0.0
+        self._outbox_backoff = 0.0
         self.screen_capture = ScreenCapture(
             settings.screenshot_timeout_seconds,
             settings.screenshot_max_bytes,
@@ -324,6 +326,10 @@ class TelegramAdapter:
     async def on_error(self, update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
         logger.error("telegram.handler_failed", extra={"error_type": type(context.error).__name__})
 
+    def defer_outbox(self) -> None:
+        self._outbox_backoff = min(30.0, max(1.0, self._outbox_backoff * 2))
+        self._outbox_resume_at = monotonic() + self._outbox_backoff
+
     async def flush(self) -> None:
         if monotonic() < self._outbox_resume_at:
             return
@@ -337,6 +343,7 @@ class TelegramAdapter:
                     self.store.record_outbox_progress(
                         message["id"], index + 1, complete=index + 1 == len(parts)
                     )
+                    self._outbox_backoff = 0.0
             except RetryAfter as exc:
                 seconds = exc.retry_after
                 delay = seconds.total_seconds() if hasattr(seconds, "total_seconds") else seconds
@@ -352,6 +359,7 @@ class TelegramAdapter:
                 )
             except NetworkError:
                 # Only the in-flight part has an uncertain delivery outcome.
+                self.defer_outbox()
                 return
             except TelegramError as exc:
                 self._outbox_resume_at = monotonic() + 5
@@ -360,7 +368,13 @@ class TelegramAdapter:
 
     async def deliver(self) -> None:
         while self.sending:
-            await self.flush()
+            try:
+                await self.flush()
+            except sqlite3.Error as exc:
+                self.defer_outbox()
+                logger.error(
+                    "telegram.outbox_storage_failed", extra={"error_type": type(exc).__name__}
+                )
             await asyncio.sleep(0.5)
 
     async def start(self) -> None:

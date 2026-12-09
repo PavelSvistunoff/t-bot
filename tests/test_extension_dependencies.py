@@ -36,7 +36,7 @@ def invoke(payload: dict) -> dict:
     async def install(command, **kwargs):
         target = Path(command[command.index("--target") + 1]) / "PIL"
         target.mkdir()
-        (target / "__init__.py").write_text('__version__ = "10.3.0"')
+        (target / "__init__.py").write_text('__version__ = "13.0.0"')
         return b""
 
     # Fake only the package download; use the real sandbox/import/activation path.
@@ -53,21 +53,21 @@ def invoke(payload: dict) -> dict:
     token = current_invocation.set(Invocation(1, 5, 10))
     try:
         result = await runtime.create_extension(
-            "Draw a graph", "tool", "pillow_chart", dependencies=["Pillow==10.3.0"]
+            "Draw a graph", "tool", "pillow_chart", dependencies=["Pillow==13.0.0"]
         )
     finally:
         current_invocation.reset(token)
     assert result["status"] == "active"
-    assert result["manifest"]["dependencies"] == ["Pillow==10.3.0"]
+    assert result["manifest"]["dependencies"] == ["Pillow==13.0.0"]
     record = extensions.get("pillow_chart")
-    assert await extensions.invoke(record, {}, 1) == {"version": "10.3.0"}
+    assert await extensions.invoke(record, {}, 1) == {"version": "13.0.0"}
     schema = generate.call_args.args[2]
     assert schema["properties"]["manifest"]["properties"]["dependencies"] == {
-        "const": ["Pillow==10.3.0"]
+        "const": ["Pillow==13.0.0"]
     }
 
 
-@pytest.mark.parametrize("dependencies", [["--target=/tmp"], ["Pillow>=1"], ["Pillow==10.3.0"]])
+@pytest.mark.parametrize("dependencies", [["--target=/tmp"], ["Pillow>=1"], ["Pillow==13.0.0"]])
 async def test_invalid_or_disallowed_explicit_dependencies_fail_before_generation(
     components, settings, monkeypatch, dependencies
 ):
@@ -89,9 +89,10 @@ async def test_create_extension_adk_schema_exposes_dependency_list(components):
     )
 
 
+@pytest.mark.sandbox
 @pytest.mark.parametrize("dependencies,expected", [(None, ["six==1.17.0"]), ([], [])])
 async def test_omitted_dependencies_allow_generation_but_empty_list_is_authoritative(
-    components, monkeypatch, dependencies, expected
+    components, monkeypatch, dependencies, expected, pip_report
 ):
     from types import SimpleNamespace
 
@@ -119,5 +120,21 @@ async def test_omitted_dependencies_allow_generation_but_empty_list_is_authorita
 
     monkeypatch.setattr(extensions, "install", install)
     monkeypatch.setattr(extensions, "validate_source", AsyncMock(return_value={}))
+
+    subprocess = sandbox.bounded_process
+    installed = []
+
+    async def run(command, **kwargs):
+        if pip_report(command, ["six==1.17.0"]):
+            return b""
+        if "install" in command and "--target" in command:
+            target = command.index("--target") + 1
+            installed.extend(command[target + 1 :])
+            (Path(command[target]) / "six.py").write_text('__version__ = "1.17.0"')
+            return b""
+        return await subprocess(command, **kwargs)
+
+    monkeypatch.setattr(sandbox, "bounded_process", run)
     result = await extensions.create("Test", "tool", "generated", "root", "", 1, dependencies)
     assert result["manifest"]["dependencies"] == expected
+    assert installed == expected

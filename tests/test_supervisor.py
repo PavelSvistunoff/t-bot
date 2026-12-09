@@ -1,5 +1,6 @@
 import asyncio
 import sys
+from contextlib import closing
 
 from t_bot.cli import backup
 from t_bot.store import Store
@@ -101,3 +102,102 @@ def test_backup_is_rejected_inside_the_bot_workspace(settings):
     with pytest.raises(BotError, match="FILESYSTEM_ROOT"):
         backup(settings, destination)
     assert not destination.exists()
+
+
+def test_failed_backup_never_publishes_incomplete_destination(
+    settings, store, tmp_path, monkeypatch
+):
+    import pytest
+
+    from t_bot.errors import BotError
+
+    def fail_copy(*args, **kwargs):
+        raise OSError("disk full")
+
+    destination = tmp_path / "snapshot"
+    monkeypatch.setattr("t_bot.cli.shutil.copytree", fail_copy)
+    with pytest.raises(OSError, match="disk full"):
+        backup(settings, destination)
+    assert not destination.exists()
+    assert list(tmp_path.glob(".t-bot-backup-*")) == []
+
+    destination.mkdir()
+    existing = destination / "existing.txt"
+    existing.write_text("keep")
+    with pytest.raises(BotError, match="вже існує"):
+        backup(settings, destination)
+    assert existing.read_text() == "keep"
+
+
+def test_backup_before_first_run_does_not_create_live_database(settings, tmp_path):
+    source = settings.data_dir / "state.sqlite3"
+    destination = tmp_path / "snapshot"
+    assert not source.exists()
+    backup(settings, destination)
+    assert not source.exists()
+    with closing(Store(destination / "state.sqlite3")) as saved:
+        assert saved.get("worker_state") is None
+
+
+def test_backup_refuses_while_supervisor_holds_its_lock(settings, tmp_path):
+    import pytest
+
+    from t_bot.errors import BotError
+    from t_bot.supervisor import process_lock
+
+    destination = tmp_path / "snapshot"
+    with (
+        process_lock(settings.data_dir / "supervisor.lock"),
+        pytest.raises(BotError, match="Інший екземпляр"),
+    ):
+        backup(settings, destination)
+    assert not destination.exists()
+
+
+async def test_signal_registration_restores_previous_handler_when_work_exits():
+    import signal
+
+    import pytest
+
+    from t_bot.supervisor import termination_signals
+
+    def previous(signum, frame):
+        return None
+
+    saved = signal.signal(signal.SIGTERM, previous)
+    try:
+        with (
+            pytest.raises(ValueError, match="startup failed"),
+            termination_signals(asyncio.Event()),
+        ):
+            raise ValueError("startup failed")
+        assert signal.getsignal(signal.SIGTERM) is previous
+    finally:
+        signal.signal(signal.SIGTERM, saved)
+
+
+async def test_restart_limit_notifies_once_and_clears_pending_restart(settings, store, monkeypatch):
+    class EarlyFailure:
+        returncode = 1
+
+        async def wait(self):
+            return self.returncode
+
+    async def launch(*args, **kwargs):
+        return EarlyFailure()
+
+    class ExpireNow:
+        async def __aenter__(self):
+            raise TimeoutError
+
+        async def __aexit__(self, *exc):
+            return None
+
+    store.set("restart_pending", {"chat_id": 5})
+    monkeypatch.setattr("t_bot.supervisor.asyncio.create_subprocess_exec", launch)
+    monkeypatch.setattr("t_bot.supervisor.asyncio.timeout", lambda seconds: ExpireNow())
+    assert await supervise(settings) == 1
+    assert store.get("restart_pending") is None
+    assert store.get("worker_state")["reason"] == "restart_limit"
+    assert len(store.pending_messages()) == 1
+    assert "Перезапуск не вдався" in store.pending_messages()[0]["text"]

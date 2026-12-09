@@ -16,6 +16,8 @@ dependencies = [
   "pydantic-settings>=2.10,<3",
   "aiosqlite>=0.21,<1",
   "jsonschema>=4.26,<5",
+  # Security floor for a transitive dependency, including non-uv installs.
+  "filelock>=4.3,<5",
   "pip>=26.3,<27",
   "ddgs>=9,<10",
 ]
@@ -27,7 +29,7 @@ dev = [
     "ruff>=0.12,<1",
     "mypy>=1.18,<2",
     "sympy==1.13.0",
-    "pillow==10.3.0",
+    "pillow==13.0.0",
 ]
 
 [project.scripts]

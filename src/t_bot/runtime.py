@@ -260,7 +260,7 @@ class AgentRuntime:
         kind: tool, agent, subagent. extension_id: unique lowercase Python identifier.
         parent: root or active parent agent ID. model: installed Ollama model or empty for default.
         dependencies: main package names or package==version; pip resolves transitive dependencies.
-        Pass the exact list returned by install_dependencies (e.g. Pillow==10.3.0 for PIL).
+        Pass the exact approved pins returned by install_dependencies.
         An explicit list is applied by host code; [] forbids added dependencies. If omitted,
         the generator chooses and declares required packages. Installation happens automatically.
         input_from: existing producer tool ID, e.g. word_count; consume its output instead of

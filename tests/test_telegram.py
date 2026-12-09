@@ -110,7 +110,9 @@ async def test_own_addressed_command_and_duplicate_update(outbox_adapter, store)
     assert outbox_adapter.jobs.queue.empty()
 
 
-async def test_long_reply_resumes_after_reopening_store(outbox_adapter, store):
+async def test_long_reply_resumes_after_reopening_store(outbox_adapter, store, monkeypatch):
+    now = 100.0
+    monkeypatch.setattr("t_bot.telegram.monotonic", lambda: now)
     text = "а" * 3500 + "б" * 3500 + "✅"
     store.notify(5, text)
     send = outbox_adapter.application.bot.send_message
@@ -122,6 +124,7 @@ async def test_long_reply_resumes_after_reopening_store(outbox_adapter, store):
     original_store = outbox_adapter.store
     outbox_adapter.store = reopened
     send.reset_mock(side_effect=True)
+    now += 1.0  # Wait until the transport retry is eligible.
     try:
         await outbox_adapter.flush()
         assert [call.kwargs["text"] for call in send.await_args_list] == chunks(text)[1:]
@@ -188,3 +191,25 @@ async def test_edits_are_not_dispatched_as_new_requests(settings, store, compone
     handler = adapter.application.handlers[0][0]
     assert handler.check_update(Update(100, message=message))
     assert not handler.check_update(Update(101, edited_message=message))
+
+
+async def test_network_outage_backoff_grows_then_resets(outbox_adapter, store, monkeypatch):
+    now = 10.0
+    monkeypatch.setattr("t_bot.telegram.monotonic", lambda: now)
+    store.notify(5, "reply")
+    send = outbox_adapter.application.bot.send_message
+    send.side_effect = [NetworkError("temporary"), NetworkError("temporary"), None]
+    await outbox_adapter.flush()
+    now += 0.5
+    await outbox_adapter.flush()
+    assert send.await_count == 1
+    now += 0.5
+    await outbox_adapter.flush()
+    now += 1.0
+    await outbox_adapter.flush()
+    assert send.await_count == 2
+    now += 1.0
+    await outbox_adapter.flush()
+    assert send.await_count == 3
+    assert store.pending_messages() == []
+    assert outbox_adapter._outbox_backoff == 0

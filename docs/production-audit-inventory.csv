@@ -1,0 +1,114 @@
+path,area,method,changed
+.env.example,repository configuration,inventory,yes
+.github/workflows/checks.yml,CI,workflow review and actionlint,yes
+.github/workflows/dependency-audit.yml,CI,workflow review and actionlint,yes
+.gitignore,repository configuration,inventory,no
+.idea/.gitignore,repository configuration,inventory,no
+.idea/misc.xml,repository configuration,inventory,no
+.idea/modules.xml,repository configuration,inventory,no
+.idea/t-bot.iml,repository configuration,inventory,no
+.idea/vcs.xml,repository configuration,inventory,no
+AGENTS.md,documentation,"scope, setup and operating requirements",yes
+LICENSE,repository configuration,inventory,no
+README.md,documentation,"scope, setup and operating requirements",yes
+TASK.md,documentation,"scope, setup and operating requirements",yes
+docs/code-review-2026-12-08.md,documentation,"scope, setup and operating requirements",no
+docs/full-review-2026-12-08.md,documentation,"scope, setup and operating requirements",no
+docs/full-review-file-inventory.csv,repository configuration,inventory,no
+docs/production-audit-2026-12-09.md,documentation,"scope, setup and operating requirements",yes
+docs/production-audit-inventory.csv,repository configuration,inventory,yes
+examples/weather_cherkasy.manifest.json,examples,inventory and Python static checks,no
+examples/weather_cherkasy.py,examples,inventory and Python static checks,no
+examples/word_count.manifest.json,examples,inventory and Python static checks,no
+examples/word_count.py,examples,inventory and Python static checks,no
+examples/writer.manifest.json,examples,inventory and Python static checks,no
+examples/writer.py,examples,inventory and Python static checks,no
+factory-reset,entrypoints,shell syntax and CLI contract review,no
+pyproject.toml,packaging,"lock consistency, build, provider comparison, advisory scans",yes
+src/t_bot/__init__.py,runtime source,"subsystem review, Ruff and mypy; targeted tests",no
+src/t_bot/__main__.py,runtime source,"subsystem review, Ruff and mypy; targeted tests",no
+src/t_bot/application.py,runtime source,"subsystem review, Ruff and mypy; targeted tests",yes
+src/t_bot/basic_tools.py,runtime source,"subsystem review, Ruff and mypy; targeted tests",no
+src/t_bot/candidate_validation.py,runtime source,"subsystem review, Ruff and mypy; targeted tests",no
+src/t_bot/cli.py,runtime source,"subsystem review, Ruff and mypy; targeted tests",yes
+src/t_bot/config.py,runtime source,"subsystem review, Ruff and mypy; targeted tests",yes
+src/t_bot/console.py,runtime source,"subsystem review, Ruff and mypy; targeted tests",no
+src/t_bot/control.py,runtime source,"subsystem review, Ruff and mypy; targeted tests",no
+src/t_bot/current_time.py,runtime source,"subsystem review, Ruff and mypy; targeted tests",no
+src/t_bot/dependencies.py,runtime source,"subsystem review, Ruff and mypy; targeted tests",yes
+src/t_bot/development_progress.py,runtime source,"subsystem review, Ruff and mypy; targeted tests",no
+src/t_bot/development_supervisor.py,runtime source,"subsystem review, Ruff and mypy; targeted tests",no
+src/t_bot/errors.py,runtime source,"subsystem review, Ruff and mypy; targeted tests",no
+src/t_bot/extension_team.py,runtime source,"subsystem review, Ruff and mypy; targeted tests",no
+src/t_bot/extensions.py,runtime source,"subsystem review, Ruff and mypy; targeted tests",yes
+src/t_bot/factory_reset.py,runtime source,"subsystem review, Ruff and mypy; targeted tests",no
+src/t_bot/filesystem.py,runtime source,"subsystem review, Ruff and mypy; targeted tests",no
+src/t_bot/help_guide.py,runtime source,"subsystem review, Ruff and mypy; targeted tests",no
+src/t_bot/image_quality.py,runtime source,"subsystem review, Ruff and mypy; targeted tests",no
+src/t_bot/jobs.py,runtime source,"subsystem review, Ruff and mypy; targeted tests",yes
+src/t_bot/logging_setup.py,runtime source,"subsystem review, Ruff and mypy; targeted tests",yes
+src/t_bot/manifest.py,runtime source,"subsystem review, Ruff and mypy; targeted tests",no
+src/t_bot/ollama.py,runtime source,"subsystem review, Ruff and mypy; targeted tests",yes
+src/t_bot/qa_expectations.py,runtime source,"subsystem review, Ruff and mypy; targeted tests",no
+src/t_bot/research_sources.py,runtime source,"subsystem review, Ruff and mypy; targeted tests",no
+src/t_bot/runtime.py,runtime source,"subsystem review, Ruff and mypy; targeted tests",yes
+src/t_bot/sandbox.py,runtime source,"subsystem review, Ruff and mypy; targeted tests",yes
+src/t_bot/sandbox_worker.py,runtime source,"subsystem review, Ruff and mypy; targeted tests",yes
+src/t_bot/screenshot.py,runtime source,"subsystem review, Ruff and mypy; targeted tests",no
+src/t_bot/sqlite_tools.py,runtime source,"subsystem review, Ruff and mypy; targeted tests",no
+src/t_bot/store.py,runtime source,"subsystem review, Ruff and mypy; targeted tests",yes
+src/t_bot/supervisor.py,runtime source,"subsystem review, Ruff and mypy; targeted tests",yes
+src/t_bot/task_progress.py,runtime source,"subsystem review, Ruff and mypy; targeted tests",no
+src/t_bot/team_agents.py,runtime source,"subsystem review, Ruff and mypy; targeted tests",no
+src/t_bot/team_evidence.py,runtime source,"subsystem review, Ruff and mypy; targeted tests",no
+src/t_bot/telegram.py,runtime source,"subsystem review, Ruff and mypy; targeted tests",yes
+src/t_bot/tool_names.py,runtime source,"subsystem review, Ruff and mypy; targeted tests",no
+src/t_bot/web_search.py,runtime source,"subsystem review, Ruff and mypy; targeted tests",yes
+src/t_bot/webpage.py,runtime source,"subsystem review, Ruff and mypy; targeted tests",yes
+start,entrypoints,shell syntax and CLI contract review,no
+tests/conftest.py,tests,"inventory, Ruff and configured test suites",yes
+tests/test_analyst_webpages.py,tests,"inventory, Ruff and configured test suites",no
+tests/test_application.py,tests,"inventory, Ruff and configured test suites",yes
+tests/test_basic_tools.py,tests,"inventory, Ruff and configured test suites",no
+tests/test_bounded_process.py,tests,"inventory, Ruff and configured test suites",yes
+tests/test_console.py,tests,"inventory, Ruff and configured test suites",no
+tests/test_control.py,tests,"inventory, Ruff and configured test suites",no
+tests/test_current_time.py,tests,"inventory, Ruff and configured test suites",no
+tests/test_dependencies.py,tests,"inventory, Ruff and configured test suites",no
+tests/test_dependency_cache.py,tests,"inventory, Ruff and configured test suites",yes
+tests/test_dependency_resolver.py,tests,"inventory, Ruff and configured test suites",no
+tests/test_development_progress.py,tests,"inventory, Ruff and configured test suites",no
+tests/test_development_supervisor.py,tests,"inventory, Ruff and configured test suites",no
+tests/test_extension_composition.py,tests,"inventory, Ruff and configured test suites",no
+tests/test_extension_dependencies.py,tests,"inventory, Ruff and configured test suites",yes
+tests/test_extension_permissions.py,tests,"inventory, Ruff and configured test suites",no
+tests/test_extension_team.py,tests,"inventory, Ruff and configured test suites",no
+tests/test_extensions.py,tests,"inventory, Ruff and configured test suites",yes
+tests/test_factory_reset.py,tests,"inventory, Ruff and configured test suites",no
+tests/test_file_attachments.py,tests,"inventory, Ruff and configured test suites",no
+tests/test_filesystem.py,tests,"inventory, Ruff and configured test suites",no
+tests/test_help.py,tests,"inventory, Ruff and configured test suites",no
+tests/test_image_pipeline.py,tests,"inventory, Ruff and configured test suites",yes
+tests/test_jobs.py,tests,"inventory, Ruff and configured test suites",yes
+tests/test_live.py,tests,"inventory, Ruff and configured test suites",no
+tests/test_logging_setup.py,tests,"inventory, Ruff and configured test suites",yes
+tests/test_ollama.py,tests,"inventory, Ruff and configured test suites",yes
+tests/test_pipeline_repairs.py,tests,"inventory, Ruff and configured test suites",no
+tests/test_qa_expectations.py,tests,"inventory, Ruff and configured test suites",no
+tests/test_research_sources.py,tests,"inventory, Ruff and configured test suites",no
+tests/test_runtime_no_content.py,tests,"inventory, Ruff and configured test suites",no
+tests/test_sandbox.py,tests,"inventory, Ruff and configured test suites",no
+tests/test_screenshot.py,tests,"inventory, Ruff and configured test suites",no
+tests/test_screenshot_telegram.py,tests,"inventory, Ruff and configured test suites",no
+tests/test_simplified_workflow.py,tests,"inventory, Ruff and configured test suites",no
+tests/test_sqlite_tools.py,tests,"inventory, Ruff and configured test suites",no
+tests/test_startup_config.py,tests,"inventory, Ruff and configured test suites",yes
+tests/test_store.py,tests,"inventory, Ruff and configured test suites",yes
+tests/test_supervisor.py,tests,"inventory, Ruff and configured test suites",yes
+tests/test_symbolic_pipeline.py,tests,"inventory, Ruff and configured test suites",no
+tests/test_team_evidence.py,tests,"inventory, Ruff and configured test suites",no
+tests/test_telegram.py,tests,"inventory, Ruff and configured test suites",yes
+tests/test_weather_example.py,tests,"inventory, Ruff and configured test suites",no
+tests/test_web_search.py,tests,"inventory, Ruff and configured test suites",yes
+tests/test_webpage.py,tests,"inventory, Ruff and configured test suites",yes
+uv.lock,packaging,"lock consistency, build, provider comparison, advisory scans",yes

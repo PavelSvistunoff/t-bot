@@ -84,7 +84,7 @@ def manifest():
         version=1,
         description="Procedural cat",
         example_usage="Draw cat",
-        dependencies=["pillow==10.3.0"],
+        dependencies=["pillow==13.0.0"],
         output_schema={
             "type": "object",
             "properties": {"file_path": {"type": "string"}, "error": {"type": "string"}},
@@ -106,7 +106,7 @@ class CatTests(unittest.TestCase):
         with Image.open(result["file_path"]) as image:
             image.load()
             self.assertGreater(image.width, 0)
-            self.assertGreater(len(set(image.getdata())), 1)
+            self.assertGreater(len(set(image.get_flattened_data())), 1)
     def test_failure_save(self):
         with patch("PIL.Image.Image.save", side_effect=OSError("no space")):
             self.assertEqual(extension.invoke({})["status"], "error")
@@ -147,7 +147,7 @@ class CatTests(unittest.TestCase):
 
 
 async def prepare(sandbox, monkeypatch):
-    pins = ["pillow==10.3.0"]
+    pins = ["pillow==13.0.0"]
     sandbox.dependency_path(pins).mkdir(parents=True, exist_ok=True)
     monkeypatch.setattr(sandbox, "prepare_dependencies", AsyncMock(return_value=pins))
 

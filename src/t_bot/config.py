@@ -9,6 +9,8 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from pydantic import Field, PrivateAttr, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
+from t_bot.errors import BotError
+
 PositiveInt = Annotated[int, Field(gt=0)]
 
 
@@ -17,6 +19,7 @@ class Settings(BaseSettings):
 
     telegram_bot_token: SecretStr = SecretStr("")
     allowed_user_ids: Annotated[set[int], NoDecode] = Field(default_factory=set)
+    allow_open_access: bool = False
     ollama_base_url: str = "http://127.0.0.1:11434"
     default_model: str = "gemma4:12b"
     bot_timezone: str = "Europe/Kyiv"
@@ -144,19 +147,19 @@ class Settings(BaseSettings):
 
     def require_telegram(self) -> None:
         if not self.telegram_bot_token.get_secret_value():
-            from t_bot.errors import BotError
-
             raise BotError("Заповніть TELEGRAM_BOT_TOKEN у .env.")
+        if not self.allowed_user_ids and not self.allow_open_access:
+            raise BotError("Заповніть ALLOWED_USER_IDS або явно дозвольте ALLOW_OPEN_ACCESS=true.")
 
     def prepare_directories(self) -> None:
         for path in (self.data_dir, self.extensions_dir):
             path.mkdir(parents=True, exist_ok=True, mode=0o700)
 
     def allows(self, user_id: int) -> bool:
-        return not self.allowed_user_ids or user_id in self.allowed_user_ids
+        if self.allowed_user_ids:
+            return user_id in self.allowed_user_ids
+        return self.allow_open_access
 
     def authorize(self, user_id: int) -> None:
-        from t_bot.errors import BotError
-
         if not self.allows(user_id):
             raise BotError("Доступ заборонено.")

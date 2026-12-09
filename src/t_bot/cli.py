@@ -4,7 +4,8 @@ import json
 import os
 import shutil
 import sqlite3
-from contextlib import closing
+import tempfile
+from contextlib import closing, suppress
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -42,8 +43,15 @@ async def doctor(settings: Settings) -> int:
     print(
         "Telegram config:", "set (getMe перевіряється під час запуску)" if configured else "missing"
     )
+    telegram_ready = configured
     if configured and not settings.allowed_user_ids:
-        print("Увага: порожній ALLOWED_USER_IDS дозволяє всім доступ, включно з адмініструванням.")
+        if settings.allow_open_access:
+            print(
+                "Увага: порожній ALLOWED_USER_IDS відкриває доступ усім (ALLOW_OPEN_ACCESS=true)."
+            )
+        else:
+            telegram_ready = False
+            print("Доступ вимкнено: порожній ALLOWED_USER_IDS. Додайте ID довірених операторів.")
 
     isolated = await Sandbox(settings).ready()
     print("OS sandbox:", "OK" if isolated else "UNAVAILABLE (extensions disabled)")
@@ -63,7 +71,7 @@ async def doctor(settings: Settings) -> int:
             print("Default model:", exc)
             return 1
         print("Default model: OK")
-        return 0 if isolated and configured else 1
+        return 0 if isolated and telegram_ready else 1
     finally:
         await ollama.close()
 
@@ -72,6 +80,8 @@ def backup(settings: Settings, destination: Path) -> None:
     from t_bot.store import Store
     from t_bot.supervisor import process_lock
 
+    if destination.is_symlink():
+        raise BotError("Шлях резервної копії не може бути символічним посиланням.")
     destination = destination.resolve()
     protected = (
         settings.data_dir,
@@ -81,34 +91,63 @@ def backup(settings: Settings, destination: Path) -> None:
     )
     if any(path is not None and destination.is_relative_to(path) for path in protected):
         raise BotError("Резервну копію слід зберігати поза робочими каталогами та FILESYSTEM_ROOT.")
-    # Taking the worker lock guarantees registry, files and ADK DB form one stopped snapshot.
-    with process_lock(settings.data_dir / "worker.lock"):
-        destination.mkdir(parents=True, exist_ok=False, mode=0o700)
-        store = Store(settings.data_dir / "state.sqlite3")
-        try:
-            store.backup(destination / "state.sqlite3")
-        finally:
-            store.close()
-        source = settings.data_dir / "sessions.sqlite3"
-        if source.exists():
-            with (
-                closing(sqlite3.connect(source)) as db,
-                closing(sqlite3.connect(destination / source.name)) as target,
-            ):
-                db.backup(target)
-        shutil.copytree(settings.extensions_dir, destination / "extensions")
-        team_runs = settings.data_dir / "team_runs"
-        if team_runs.exists():
-            shutil.copytree(team_runs, destination / "team_runs")
-        (destination / "metadata.json").write_text(
-            json.dumps(
-                {
-                    "created": datetime.now(UTC).isoformat(),
-                    "schema": 1,
-                }
+    # Hold both locks in supervisor-first order: no worker or automatic restart can race the copy.
+    with (
+        process_lock(settings.data_dir / "supervisor.lock"),
+        process_lock(settings.data_dir / "worker.lock"),
+    ):
+        if destination.exists():
+            raise BotError("Шлях резервної копії вже існує.")
+        destination.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        with tempfile.TemporaryDirectory(prefix=".t-bot-backup-", dir=destination.parent) as name:
+            staging = Path(name)
+            state = settings.data_dir / "state.sqlite3"
+            if state.exists() or state.is_symlink():
+                copy_database(state, staging / state.name)
+            else:
+                # Preserve the valid empty snapshot when the bot has not run yet.
+                with closing(Store(staging / state.name)):
+                    pass
+            sessions = settings.data_dir / "sessions.sqlite3"
+            if sessions.exists() or sessions.is_symlink():
+                copy_database(sessions, staging / sessions.name)
+            shutil.copytree(settings.extensions_dir, staging / "extensions", ignore=reject_symlinks)
+            team_runs = settings.data_dir / "team_runs"
+            if team_runs.exists() or team_runs.is_symlink():
+                if team_runs.is_symlink():
+                    raise BotError("Резервна копія не підтримує посилання у службових каталогах.")
+                shutil.copytree(team_runs, staging / "team_runs", ignore=reject_symlinks)
+            (staging / "metadata.json").write_text(
+                json.dumps({"created": datetime.now(UTC).isoformat(), "schema": 1}),
+                encoding="utf-8",
             )
-        )
+            # An exclusive reservation prevents replacing a pre-existing destination.
+            destination.mkdir(exist_ok=False, mode=0o700)
+            try:
+                staging.replace(destination)
+            except OSError:
+                with suppress(OSError):
+                    destination.rmdir()
+                raise
     print(destination)
+
+
+def copy_database(source: Path, destination: Path) -> None:
+    if source.is_symlink() or not source.is_file():
+        raise BotError("Резервна копія приймає лише звичайні файли SQLite.")
+    with (
+        closing(sqlite3.connect(source.as_uri() + "?mode=ro", uri=True)) as db,
+        closing(sqlite3.connect(destination)) as target,
+    ):
+        db.backup(target)
+        if target.execute("PRAGMA quick_check").fetchall() != [("ok",)]:
+            raise BotError("SQLite не підтвердила цілісність резервної копії.")
+
+
+def reject_symlinks(directory: str, names: list[str]) -> list[str]:
+    if any((Path(directory) / name).is_symlink() for name in names):
+        raise BotError("Резервна копія не підтримує посилання у службових каталогах.")
+    return []
 
 
 def main() -> None:

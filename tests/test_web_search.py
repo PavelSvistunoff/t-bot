@@ -141,3 +141,24 @@ def test_search_falls_back_when_primary_has_only_unusable_results(monkeypatch):
     )
     result = WebSearch(5, 5).search("docs")
     assert result["provider"] == "bing_rss" and result["results"][0]["title"] == "Docs"
+
+
+def test_search_keeps_complete_links_without_duplicates(monkeypatch):
+    class Provider:
+        def __init__(self, **kwargs):
+            pass
+
+        def text(self, *args, **kwargs):
+            return [
+                {"href": "https://example.org/api" + "?q=" + "a" * 1999},
+                {"href": " https://example.org/docs "},
+                {"href": "https://example.org/docs"},
+                {"href": "https://example.org/reference"},
+            ]
+
+    monkeypatch.setattr("t_bot.web_search.DDGS", Provider)
+    result = WebSearch(5, 5).search("docs")
+    assert [entry["url"] for entry in result["results"]] == [
+        "https://example.org/docs",
+        "https://example.org/reference",
+    ]
