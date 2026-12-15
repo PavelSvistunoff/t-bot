@@ -1,0 +1,142 @@
+import asyncio
+import json
+from unittest.mock import AsyncMock
+
+import httpx
+import pytest
+
+from t_bot.extension_team import TeamFailure
+
+pytestmark = pytest.mark.team
+
+
+@pytest.mark.parametrize(
+    "case", ["clean", "malformed", "http_503", "missing", "timeout", "unavailable", "qa_rejects"]
+)
+async def test_role_pipeline_http_boundary(components, settings, monkeypatch, case):
+    _, extensions, _, _ = components
+    team = extensions.team
+    settings.extension_team_fallback_models = ["fallback"]
+    settings.extension_team_stage_attempts = 2
+    settings.extension_team_max_rounds = 1
+    settings.model_timeout_seconds = 1 if case == "timeout" else 10
+    primary = settings.default_model
+    req = "Double an integer"
+    spec = {
+        "objective": req,
+        "requirements": ["Double an integer"],
+        "acceptance_criteria": ["Return the doubled value"],
+        "happy_path": ["Integer input succeeds"],
+        "failure_path": ["Reject strings"],
+    }
+    url = "https://docs.python.org/3/"
+    quote = "Official Python documentation"
+    monkeypatch.setattr(team.web, "search", lambda *_: {"results": [{"url": url, "title": quote}]})
+    models = [primary, "fallback"]
+    if case == "missing":
+        models.remove(primary)
+    chats = []
+    shows = []
+
+    async def handler(request):
+        path = request.url.path
+        if path == "/api/tags":
+            return httpx.Response(200, json={"models": [{"name": name} for name in models]})
+        body = json.loads(request.content)
+        model = body["model"]
+        if path == "/api/show":
+            shows.append(model)
+            return httpx.Response(200, json={"capabilities": ["completion"]})
+        assert path == "/api/chat"
+        assert body["stream"] is False
+        schema = body["format"]
+        props = schema["properties"]
+        chats.append((model, tuple(props)))
+        if case == "unavailable" or case == "http_503" and len(chats) == 1:
+            return httpx.Response(503)
+        if case == "timeout" and len(chats) == 1:
+            await asyncio.sleep(30)
+        if case == "malformed" and len(chats) == 1:
+            return httpx.Response(200, json={"message": {"content": "I am not JSON"}})
+        if "queries" in props:
+            result = {"queries": ["Python official documentation"]}
+        elif "source_checks" in props:
+            result = {
+                **spec,
+                "source_checks": [{"url": url, "quote": quote, "conclusion": "Use docs"}],
+            }
+        elif "source" in props:
+            result = {
+                "source": "def invoke(payload):\n    return {'doubled': payload['number'] * 2}\n",
+                "manifest": {"id": "doubler"},
+            }
+        elif "tests" in props:
+            result = {"tests": ["import unittest", "import extension"], "notes": "Fixed fixture"}
+        elif "decision" in props:
+            result = {"decision": "approve", "findings": []}
+        else:
+            result = spec
+        return httpx.Response(200, json={"message": {"content": json.dumps(result)}})
+
+    validate = AsyncMock(side_effect=lambda proposal: proposal)
+    execute = AsyncMock(
+        return_value={
+            "passed": case != "qa_rejects",
+            "tests_run": 2,
+            "failures": ["fixture fails"] if case == "qa_rejects" else [],
+        }
+    )
+    from t_bot.manifest import Manifest
+
+    orig = team.roles.ollama.client
+    async with httpx.AsyncClient(
+        base_url="http://ollama.test", transport=httpx.MockTransport(handler)
+    ) as client:
+        monkeypatch.setattr(team.roles.ollama, "client", client)
+        args = dict(
+            request=req,
+            extension_id="doubler",
+            user_id=1,
+            model=primary,
+            developer_context="Implement",
+            developer_schema={
+                "type": "object",
+                "properties": {
+                    "source": {"type": "string"},
+                    "manifest": Manifest.model_json_schema(),
+                },
+            },
+            validate=validate,
+            execute_tests=execute,
+        )
+        if case in {"unavailable", "qa_rejects"}:
+            with pytest.raises(TeamFailure) as err:
+                await team.run(**args)
+            report = team.report(err.value.report["id"], 1)
+            assert report["status"] == "failed"
+            assert not any(
+                e["stage"] == "SupervisorDecision" and e["data"].get("action") == "activate"
+                for e in report["events"]
+            )
+            if case == "unavailable":
+                assert [item[0] for item in chats] == [primary, "fallback"]
+                execute.assert_not_awaited()
+            else:
+                execute.assert_awaited_once()
+        else:
+            result = await team.run(**args)
+            report = team.report(result["team_run_id"], 1)
+            assert report["status"] == "approved"
+            validate.assert_awaited_once()
+            execute.assert_awaited_once()
+            if case == "missing":
+                assert chats[0][0] == "fallback"
+                assert primary not in shows
+            elif case != "clean":
+                assert [item[0] for item in chats[:2]] == [primary, "fallback"]
+            assert all(
+                stage in {e["stage"] for e in report["events"]}
+                for stage in ("PM", "Analyst", "Developer", "QA", "Reviewer", "SupervisorDecision")
+            )
+        assert not extensions.records()
+    monkeypatch.setattr(team.roles.ollama, "client", orig)

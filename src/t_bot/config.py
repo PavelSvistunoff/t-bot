@@ -50,6 +50,7 @@ class Settings(BaseSettings):
     max_llm_calls: PositiveInt = 16
     extension_team_timeout_seconds: PositiveInt = 900
     extension_team_max_rounds: PositiveInt = 3
+    extension_team_recovery_enabled: bool = False
     extension_team_stage_attempts: PositiveInt = 2
     extension_team_max_calls: PositiveInt = 24
     extension_team_stagnation_limit: PositiveInt = 3

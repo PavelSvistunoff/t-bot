@@ -446,3 +446,89 @@ async def test_report_recovery_tolerates_an_incomplete_candidate(components):
     await extensions.team.save(report)
     await extensions.team.recover({})
     assert extensions.team.report(report["id"], 1)["status"] == "interrupted"
+
+
+@pytest.mark.parametrize(
+    ("case", "calls", "recovered"),
+    [
+        ("success", 24, True),
+        ("repeated_failure", 24, False),
+        ("sandbox_unavailable", 24, False),
+        ("no_budget", 9, False),
+        ("disabled", 24, False),
+    ],
+)
+async def test_fresh_implementation_after_executed_qa_failure(
+    components, settings, monkeypatch, case, calls, recovered
+):
+    _, extensions, _, _ = components
+    team = extensions.team
+    settings.extension_team_recovery_enabled = case != "disabled"
+    settings.extension_team_max_rounds = 1
+    settings.extension_team_max_calls = calls
+    settings.extension_team_fallback_models = ["fallback"]
+    research(team, monkeypatch)
+    developers = []
+    qa_feedback = "Expected 6, received 7"
+
+    async def ask(role, model, context, schema):
+        fields = schema["properties"]
+        if role == "Developer":
+            developers.append((model, context))
+            if len(developers) == 1:
+                return {**artifact(), "source": SOURCE.replace("number * 2}", "number * 2 + 1}")}
+            assert model == "fallback"
+            assert qa_feedback in context
+            assert '"candidate": {}' in context
+            return artifact()
+        if role == "QA" and "tests" in fields:
+            assert len(developers) == 1, "Recovery must reuse the failing QA suite"
+            return {"tests": TESTS, "notes": "Expected behavior"}
+        if role in {"QA", "Reviewer"}:
+            return {"decision": "approve", "findings": []}
+        if "queries" in fields:
+            return {"queries": ["Python docs"]}
+        result = spec()
+        if "source_checks" not in fields:
+            result.pop("source_checks")
+        return result
+
+    async def execute(candidate, tests):
+        assert tests == TESTS
+        if case == "sandbox_unavailable":
+            return {"passed": False, "target": "qa", "feedback": "Sandbox unavailable"}
+        if case == "repeated_failure" or candidate["source"] != SOURCE:
+            return {"passed": False, "tests_run": 3, "failures": [qa_feedback]}
+        return {
+            "passed": True,
+            "tests_run": 3,
+            "failures": [],
+            "errors": [],
+            "skipped": [],
+        }
+
+    monkeypatch.setattr(team.roles, "ask", ask)
+    args = dict(
+        request="Double a number",
+        extension_id="doubler",
+        user_id=1,
+        model="primary",
+        developer_context="Implement",
+        developer_schema={"properties": {}},
+        validate=AsyncMock(side_effect=lambda candidate: candidate),
+        execute_tests=execute,
+    )
+    if recovered:
+        result = await team.run(**args)
+        report = team.report(result["team_run_id"], 1)
+        assert report["candidate"]["source"] == SOURCE
+        assert report["status"] == "approved"
+    else:
+        with pytest.raises(TeamFailure) as failed:
+            await team.run(**args)
+        report = team.report(failed.value.report["id"], 1)
+        assert report["status"] == "failed"
+    should_retry = case in {"success", "repeated_failure"}
+    assert len(developers) == (2 if should_retry else 1)
+    assert sum(event["stage"] == "Recovery" for event in report["events"]) == int(should_retry)
+    assert not extensions.records()
