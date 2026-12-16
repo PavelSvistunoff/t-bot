@@ -385,14 +385,20 @@ from pathlib import Path
 
 def invoke(payload: dict) -> dict:
     """Report the deliberate visibility differences between test and invoke."""
+    scratch_marker = Path("qa-marker.txt")
     if payload.get("make_marker"):
-        Path("qa-marker.txt").write_text("temporary")
+        scratch_marker.write_text("temporary")
+    writable = scratch_marker.is_file() and scratch_marker.read_text() == "temporary"
     try:
         with socket.create_connection(("127.0.0.1", {port}), timeout=1):
             reachable = True
     except OSError:
         reachable = False
-    return {{"live": Path("persistent-marker.txt").exists(), "network": reachable}}
+    return {{
+        "live": Path("persistent-marker.txt").exists(),
+        "network": reachable,
+        "scratch": writable,
+    }}
 '''
         )
         (directory / "tests.py").write_text(
@@ -400,20 +406,23 @@ def invoke(payload: dict) -> dict:
 import extension
 
 class IsolationContract(unittest.TestCase):
-    def test_qa_uses_disposable_storage_without_network(self):
-        self.assertEqual(
-            extension.invoke({"make_marker": True}),
-            {"live": False, "network": False},
-        )
+    def test_happy_qa_can_write_to_its_scratch_workspace(self):
+        self.assertTrue(extension.invoke({"make_marker": True})["scratch"])
+
+    def test_failure_qa_cannot_see_persistent_files_or_reach_host_network(self):
+        result = extension.invoke({})
+        self.assertFalse(result["live"])
+        self.assertFalse(result["network"])
 """
         )
 
         assert await sandbox.execute(directory, manifest, "invoke", {}) == {
             "live": True,
             "network": True,
+            "scratch": False,
         }
         qa = await sandbox.execute(directory, manifest, "test", {})
 
-    assert qa["passed"] and qa["tests_run"] == 1, qa
+    assert qa["passed"] and qa["tests_run"] == 2, f"{qa!r}"
     assert live_marker.read_text() == "synthetic marker"
     assert not (settings.filesystem_root / "qa-marker.txt").exists()
