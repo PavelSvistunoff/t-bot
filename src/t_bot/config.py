@@ -56,6 +56,7 @@ class Settings(BaseSettings):
     extension_team_stagnation_limit: PositiveInt = 3
     extension_team_no_progress_limit: PositiveInt = 6
     extension_team_fallback_models: list[str] = Field(default_factory=list)
+    extension_developer_rules_file: Path | None = None
     max_delegation_depth: PositiveInt = 3
     max_context_chars: Annotated[int, Field(ge=4000)] = 48000
     max_input_chars: PositiveInt = 12000
@@ -135,6 +136,7 @@ class Settings(BaseSettings):
         self.sqlite_database_dir = (
             self.sqlite_database_dir or self.data_dir / "databases"
         ).resolve()
+        self._resolve_developer_rules_file()
         for runtime in (Path(sys.prefix), Path(sys.base_prefix)):
             if any(
                 path.is_relative_to(runtime.resolve())
@@ -144,6 +146,17 @@ class Settings(BaseSettings):
         if self.extensions_dir == self.data_dir:
             raise ValueError("EXTENSIONS_DIR must be separate from DATA_DIR")
         return self
+
+    def _resolve_developer_rules_file(self) -> None:
+        if self.extension_developer_rules_file is None:
+            return
+        source = self.extension_developer_rules_file.resolve()
+        writable_roots = (self.filesystem_root, self.data_dir, self.extensions_dir)
+        if any(source.is_relative_to(root) for root in writable_roots):
+            raise ValueError(
+                "EXTENSION_DEVELOPER_RULES_FILE must be outside bot-writable directories"
+            )
+        self.extension_developer_rules_file = source
 
     def require_telegram(self) -> None:
         if not self.telegram_bot_token.get_secret_value():

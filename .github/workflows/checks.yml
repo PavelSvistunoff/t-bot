@@ -81,3 +81,4 @@ jobs:
           cd "$RUNNER_TEMP"
           "$smoke/bin/t-bot" --help
           "$smoke/bin/python" -c "from t_bot.application import run_worker"
+          "$smoke/bin/python" -c "from t_bot.extension_team import _read_developer_rules; assert _read_developer_rules(None)"

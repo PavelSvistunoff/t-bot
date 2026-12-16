@@ -11,6 +11,7 @@ import tempfile
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
+from importlib.resources import files
 from pathlib import Path
 from typing import Protocol
 from uuid import uuid4
@@ -145,9 +146,18 @@ ANALYSIS_SCHEMA["properties"]["source_checks"] = {
 ANALYSIS_SCHEMA["required"] = [*SPEC_SCHEMA["required"], "source_checks"]
 
 
-async def _read_developer_rules() -> str:
-    guidelines = Path.cwd() / "AGENTS.md"
-    return await asyncio.to_thread(guidelines.read_text) if guidelines.is_file() else ""
+def _read_developer_rules(override: Path | None) -> str:
+    source = override if override is not None else files("t_bot").joinpath("developer_rules.md")
+    try:
+        if not source.is_file():
+            raise FileNotFoundError
+        with source.open("r", encoding="utf-8") as rules:
+            text = rules.read(20_000)
+    except (OSError, UnicodeError) as exc:
+        raise BotError("Не вдалося прочитати правила Developer. Перевірте конфігурацію.") from exc
+    if not text.strip():
+        raise BotError("Файл правил Developer порожній.")
+    return text
 
 
 def _pipeline_error(exc: Exception) -> str:
@@ -422,7 +432,7 @@ class _RoleStages:
             + "\nFINAL TECHNICAL TASK:\n"
             + json.dumps(state.specification)
             + "\nREPOSITORY CLEAN CODE RULES:\n"
-            + clean_code[:20000]
+            + clean_code
             + "\nPREVIOUS SOURCE AND FEEDBACK:\n"
             + json.dumps({"candidate": state.candidate, "feedback": state.feedback}),
             developer_schema,
@@ -981,11 +991,13 @@ class ExtensionTeam:
             return await self._research(request, queries, report["id"], reporter, record)
 
         async with self._pipeline_deadline(report, journal):
+            clean_code = await asyncio.to_thread(
+                _read_developer_rules, self.settings.extension_developer_rules_file
+            )
             final_spec = await stages.prepare_initial_specification(
                 developer_context, gather_evidence
             )
             await journal.record_specification(final_spec)
-            clean_code = await _read_developer_rules()
             specification_audit = audit_specification(request, final_spec)
             await record("SpecificationAudit", specification_audit)
             state = _RoundState.from_specification_audit(final_spec, specification_audit)

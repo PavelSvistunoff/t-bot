@@ -66,6 +66,7 @@ async def test_role_pipeline_http_boundary(components, settings, monkeypatch, ca
                 "source_checks": [{"url": url, "quote": quote, "conclusion": "Use docs"}],
             }
         elif "source" in props:
+            assert "# Runtime rules for Developer" in body["messages"][0]["content"]
             result = {
                 "source": "def invoke(payload):\n    return {'doubled': payload['number'] * 2}\n",
                 "manifest": {"id": "doubler"},
