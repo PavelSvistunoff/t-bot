@@ -281,3 +281,31 @@ async def test_close_still_shuts_down_on_outbox_storage_error(
     outbox_adapter.application.shutdown.assert_awaited_once_with()
     assert any(record.message == "telegram.outbox_storage_failed" for record in caplog.records)
     assert "storage details not for logs" not in caplog.text
+
+
+async def test_new_session_refuses_pending_jobs_and_advances_once(outbox_adapter, store):
+    user_id, chat_id, update_id = 1, 5, 707
+    generation_key = f"session_generation:{user_id}:{chat_id}"
+    store.enqueue(update_id, user_id, chat_id, "pending request")
+
+    with pytest.raises(BotError, match="Спершу завершіть"):
+        await outbox_adapter.command("/new", user_id, chat_id)
+    assert store.get(generation_key, 0) == 0
+
+    outbox_adapter.jobs.cancel(update_id, user_id, chat_id)
+    assert await outbox_adapter.command("/new", user_id, chat_id) == "Розпочато нову сесію."
+    assert store.get(generation_key) == 1
+
+
+async def test_status_reports_jobs_even_when_ollama_is_unavailable(
+    outbox_adapter, store, monkeypatch
+):
+    store.enqueue(708, 1, 5, "pending request")
+    monkeypatch.setattr(outbox_adapter.ollama, "models", AsyncMock(side_effect=BotError("offline")))
+
+    status = await outbox_adapter.command("/status", 1, 5)
+
+    assert "Ollama: недоступна" in status
+    assert "Модель:" in status
+    assert "Черга:" in status
+    assert "708" in status

@@ -69,6 +69,13 @@ def is_time_request(text: str) -> bool:
     return bool(normalized) and normalized.split()[0].split("@")[0] == "/time"
 
 
+def is_help_request(text: str) -> bool:
+    if normalize_request(text) in {"допомога", "help"}:
+        return True
+    words = text.split(maxsplit=1)
+    return bool(words) and words[0].partition("@")[0].casefold() in {"/help", "/start"}
+
+
 class TelegramAdapter:
     def __init__(
         self,
@@ -197,10 +204,7 @@ class TelegramAdapter:
             self.settings.authorize(user_id)
             screen_request = is_screenshot_request(text)
             time_request = is_time_request(text)
-            help_request = normalize_request(text) in {"допомога", "help"} or (
-                bool(text.split())
-                and text.split()[0].split("@")[0].casefold() in {"/help", "/start"}
-            )
+            help_request = is_help_request(text)
             if screen_request or time_request or help_request:
                 if self.store.claim_update(update.update_id):
                     if help_request:
@@ -231,7 +235,7 @@ class TelegramAdapter:
         args = parts[1:]
         if command in {"/start", "/help"}:
             self.store.audit(user_id, "help.read", "")
-            return render_help(r.manifest for r in self.extensions.records())
+            return render_help(record.manifest for record in self.extensions.records())
         if command == "/builds":
             reports = await asyncio.to_thread(self.extensions.team.reports, user_id)
             return (
@@ -248,39 +252,9 @@ class TelegramAdapter:
         if command == "/models":
             return "\n".join(await self.ollama.models()) or "Моделей немає."
         if command == "/model":
-            if not args:
-                return "Поточна модель: " + self.store.get(
-                    "model:root", self.settings.default_model
-                )
-            model, agent_id = args[0], args[1] if len(args) > 1 else "root"
-            await self.ollama.require_model(model)
-            if agent_id != "root" and self.extensions.get(agent_id).manifest.kind == "tool":
-                raise BotError("Інструмент не має моделі.")
-            self.store.set("model:" + agent_id, model)
-            self.store.audit(user_id, "model", f"{agent_id}:{model}")
-            return f"{agent_id}: {model}; застосовується з наступного повідомлення."
+            return await self._model_command(args, user_id)
         if command in {"/agents", "/tools", "/extensions"}:
-            records = self.extensions.records(active_only=command != "/extensions")
-            if command == "/tools":
-                records = [r for r in records if r.manifest.kind == "tool"]
-            elif command == "/agents":
-                records = [r for r in records if r.manifest.kind != "tool"]
-            listing = (
-                "\n".join(
-                    f"{r.manifest.id} v{r.manifest.version} "
-                    f"[{'active' if r.active else 'inactive'}] ({r.manifest.kind}, "
-                    f"parent={r.manifest.parent}): {r.manifest.description}"
-                    for r in records
-                )
-                or "Розширень немає. Попросіть агента створити потрібне."
-            )
-            if command == "/tools":
-                builtins = "\n".join(
-                    f"{name}: {description}"
-                    for name, description in BASIC_TOOL_DESCRIPTIONS.items()
-                )
-                return "Базові інструменти:\n" + builtins + "\n\nРозширення:\n" + listing
-            return listing
+            return self._list_extensions(command)
         if command == "/source":
             if len(args) not in {1, 2}:
                 raise BotError("/source ID [VERSION]")
@@ -303,26 +277,65 @@ class TelegramAdapter:
                 raise BotError("/cancel TASK_ID")
             return self.jobs.cancel(int(args[0]), user_id, chat_id)
         if command == "/new":
-            if self.store.has_pending_jobs(user_id, chat_id):
-                raise BotError("Спершу завершіть або скасуйте поточні задачі.")
-            key = f"session_generation:{user_id}:{chat_id}"
-            self.store.set(key, self.store.get(key, 0) + 1)
-            return "Розпочато нову сесію."
+            return self._start_new_session(user_id, chat_id)
         if command == "/restart":
             return self.restart.request(user_id, chat_id, "Telegram /restart")
         if command == "/status":
-            try:
-                models = await self.ollama.models()
-                health = "Ollama: доступна"
-            except BotError:
-                models, health = [], "Ollama: недоступна"
-            model = self.store.get("model:root", self.settings.default_model)
-            return (
-                f"{health}\nМодель: {model} ({'встановлена' if model in models else 'відсутня'})\n"
-                f"Черга: {self.jobs.queue.qsize()}\n"
-                + json.dumps(self.store.jobs(user_id, chat_id), ensure_ascii=False, indent=2)
-            )
+            return await self._status(user_id, chat_id)
         return "Невідома команда. /help"
+
+    async def _model_command(self, args: list[str], user_id: int) -> str:
+        if not args:
+            return "Поточна модель: " + self.store.get("model:root", self.settings.default_model)
+        model, agent_id = args[0], args[1] if len(args) > 1 else "root"
+        await self.ollama.require_model(model)
+        if agent_id != "root" and self.extensions.get(agent_id).manifest.kind == "tool":
+            raise BotError("Інструмент не має моделі.")
+        self.store.set("model:" + agent_id, model)
+        self.store.audit(user_id, "model", f"{agent_id}:{model}")
+        return f"{agent_id}: {model}; застосовується з наступного повідомлення."
+
+    def _list_extensions(self, command: str) -> str:
+        records = self.extensions.records(active_only=command != "/extensions")
+        if command == "/tools":
+            records = [record for record in records if record.manifest.kind == "tool"]
+        elif command == "/agents":
+            records = [record for record in records if record.manifest.kind != "tool"]
+        listing = (
+            "\n".join(
+                f"{record.manifest.id} v{record.manifest.version} "
+                f"[{'active' if record.active else 'inactive'}] ({record.manifest.kind}, "
+                f"parent={record.manifest.parent}): {record.manifest.description}"
+                for record in records
+            )
+            or "Розширень немає. Попросіть агента створити потрібне."
+        )
+        if command == "/tools":
+            builtins = "\n".join(
+                f"{name}: {description}" for name, description in BASIC_TOOL_DESCRIPTIONS.items()
+            )
+            return "Базові інструменти:\n" + builtins + "\n\nРозширення:\n" + listing
+        return listing
+
+    def _start_new_session(self, user_id: int, chat_id: int) -> str:
+        if self.store.has_pending_jobs(user_id, chat_id):
+            raise BotError("Спершу завершіть або скасуйте поточні задачі.")
+        key = f"session_generation:{user_id}:{chat_id}"
+        self.store.set(key, self.store.get(key, 0) + 1)
+        return "Розпочато нову сесію."
+
+    async def _status(self, user_id: int, chat_id: int) -> str:
+        try:
+            models = await self.ollama.models()
+            health = "Ollama: доступна"
+        except BotError:
+            models, health = [], "Ollama: недоступна"
+        model = self.store.get("model:root", self.settings.default_model)
+        return (
+            f"{health}\nМодель: {model} ({'встановлена' if model in models else 'відсутня'})\n"
+            f"Черга: {self.jobs.queue.qsize()}\n"
+            + json.dumps(self.store.jobs(user_id, chat_id), ensure_ascii=False, indent=2)
+        )
 
     async def on_error(self, update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
         logger.error("telegram.handler_failed", extra={"error_type": type(context.error).__name__})
