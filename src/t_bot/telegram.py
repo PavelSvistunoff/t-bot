@@ -2,6 +2,7 @@ import asyncio
 import json
 import logging
 import sqlite3
+from functools import partial
 from time import monotonic
 
 from telegram import Bot, InputFile, Message, Update
@@ -24,7 +25,7 @@ from t_bot.help_guide import render_help
 from t_bot.jobs import Jobs
 from t_bot.ollama import Ollama
 from t_bot.screenshot import ScreenCapture, ScreenImage
-from t_bot.store import Store
+from t_bot.store import Store, is_sqlite_locked
 from t_bot.tool_names import BASIC_TOOL_DESCRIPTIONS
 
 logger = logging.getLogger(__name__)
@@ -226,25 +227,44 @@ class TelegramAdapter:
             return
 
         try:
+            await self._dispatch_text(
+                update.update_id, user_id, chat_id, text, command_text, context.bot
+            )
+        except sqlite3.OperationalError as exc:
+            if not is_sqlite_locked(exc):
+                raise
+            await send_text(
+                context.bot,
+                chat_id,
+                "Сховище тимчасово зайняте. Не вдалося підтвердити результат; "
+                "перевірте /status перед повторною спробою.",
+            )
+
+    async def _dispatch_text(
+        self, update_id: int, user_id: int, chat_id: int, text: str, command_text: str, bot: Bot
+    ) -> None:
+        try:
             self.settings.authorize(user_id)
             shortcut = _shortcut_command(text)
             if shortcut is None and not command_text.startswith("/"):
-                self.jobs.submit(update.update_id, user_id, chat_id, text)
+                await self.store.retry_write(
+                    lambda: self.jobs.submit(update_id, user_id, chat_id, text)
+                )
                 return
 
-            if not self.store.claim_update(update.update_id):
+            if not await self.store.retry_write(lambda: self.store.claim_update(update_id)):
                 return
             if shortcut == "/screenshot":
                 await self.send_screenshot(user_id, chat_id)
                 return
             response = await self.command(shortcut or command_text, user_id, chat_id)
-            self.store.notify(chat_id, response)
+            await self.store.retry_write(lambda: self.store.notify(chat_id, response))
         except (BotError, ValueError) as exc:
             message = str(exc) if isinstance(exc, BotError) else "Некоректні аргументи. /help"
             if self.settings.allows(user_id):
-                self.store.notify(chat_id, message)
+                await self.store.retry_write(lambda: self.store.notify(chat_id, message))
             else:
-                await send_text(context.bot, chat_id, "Доступ заборонено.")
+                await send_text(bot, chat_id, "Доступ заборонено.")
 
     async def command(self, text: str, user_id: int, chat_id: int) -> str:
         self.settings.authorize(user_id)
@@ -253,10 +273,12 @@ class TelegramAdapter:
         args = parts[1:]
         match command:
             case "/start" | "/help":
-                self.store.audit(user_id, "help.read", "")
+                await self.store.retry_write(lambda: self.store.audit(user_id, "help.read", ""))
                 return render_help(record.manifest for record in self.extensions.records())
             case "/time":
-                self.store.audit(user_id, "clock.read", self.settings.bot_timezone)
+                await self.store.retry_write(
+                    lambda: self.store.audit(user_id, "clock.read", self.settings.bot_timezone)
+                )
                 return format_datetime(current_datetime(self.settings.bot_timezone))
             case "/status":
                 return await self._status(user_id, chat_id)
@@ -271,7 +293,9 @@ class TelegramAdapter:
             case "/agents" | "/tools" | "/extensions" | "/source" | "/extension":
                 return await self._extension_command(command, args, user_id)
             case "/cancel" | "/new" | "/restart":
-                return self._control_command(command, args, user_id, chat_id)
+                return await self.store.retry_write(
+                    lambda: self._control_command(command, args, user_id, chat_id)
+                )
             case _:
                 return "Невідома команда. /help"
 
@@ -325,8 +349,10 @@ class TelegramAdapter:
         await self.ollama.require_model(model)
         if agent_id != "root" and self.extensions.get(agent_id).manifest.kind == "tool":
             raise BotError("Інструмент не має моделі.")
-        self.store.set("model:" + agent_id, model)
-        self.store.audit(user_id, "model", f"{agent_id}:{model}")
+        await self.store.retry_write(lambda: self.store.set("model:" + agent_id, model))
+        await self.store.retry_write(
+            lambda: self.store.audit(user_id, "model", f"{agent_id}:{model}")
+        )
         return f"{agent_id}: {model}; застосовується з наступного повідомлення."
 
     def _list_extensions(self, command: str) -> str:
@@ -378,10 +404,12 @@ class TelegramAdapter:
         self._outbox_backoff = min(30.0, max(1.0, self._outbox_backoff * 2))
         self._outbox_resume_at = monotonic() + self._outbox_backoff
 
-    def _persist_outbox_receipt(self) -> None:
+    async def _persist_outbox_receipt(self) -> None:
         if self._outbox_receipt is not None:
             message_id, next_part, complete = self._outbox_receipt
-            self.store.record_outbox_progress(message_id, next_part, complete=complete)
+            await self.store.retry_write(
+                lambda: self.store.record_outbox_progress(message_id, next_part, complete=complete)
+            )
             self._outbox_receipt = None
             self._outbox_backoff = 0.0
 
@@ -400,7 +428,7 @@ class TelegramAdapter:
             return
         # The API may have accepted a chunk even if SQLite could not save its cursor.
         # Retry that write before sending more text in this process.
-        self._persist_outbox_receipt()
+        await self._persist_outbox_receipt()
         for message in self.store.pending_messages():
             parts = chunks(message["text"])
             try:
@@ -409,7 +437,7 @@ class TelegramAdapter:
                         chat_id=message["chat_id"], text=parts[index]
                     )
                     self._outbox_receipt = (message["id"], index + 1, index + 1 == len(parts))
-                    self._persist_outbox_receipt()
+                    await self._persist_outbox_receipt()
             except RetryAfter as exc:
                 seconds = exc.retry_after
                 delay = seconds.total_seconds() if hasattr(seconds, "total_seconds") else seconds
@@ -418,7 +446,9 @@ class TelegramAdapter:
             except (BadRequest, Forbidden, ChatMigrated) as exc:
                 # BadRequest inherits NetworkError but is a definite rejection, not transport loss.
                 error_type = type(exc).__name__
-                self.store.mark_outbox_failed(message["id"], error_type)
+                await self.store.retry_write(
+                    partial(self.store.mark_outbox_failed, message["id"], error_type)
+                )
                 logger.warning(
                     "telegram.message_undeliverable",
                     extra={"outbox_id": message["id"], "error_type": error_type},
@@ -464,7 +494,7 @@ class TelegramAdapter:
             if self.initialized:
                 async with asyncio.timeout(5):
                     # Give an already-confirmed chunk one last chance to save, even in backoff.
-                    self._persist_outbox_receipt()
+                    await self._persist_outbox_receipt()
                     await self.flush()
         except TimeoutError:
             pass  # Undelivered messages remain durable for next startup.

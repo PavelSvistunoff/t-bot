@@ -1,12 +1,20 @@
 """Durable operations and an outbox; accepted updates are never executed twice."""
 
+import asyncio
 import json
 import sqlite3
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import closing, contextmanager
 from pathlib import Path
 from typing import Any, TypedDict, cast
+
+_SQLITE_RETRY_DELAYS_SECONDS = (0.05, 0.15)
+
+
+def is_sqlite_locked(error: sqlite3.OperationalError) -> bool:
+    primary_code = getattr(error, "sqlite_errorcode", 0) & 0xFF
+    return primary_code in {sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED}
 
 
 class JobRow(TypedDict):
@@ -89,6 +97,27 @@ class Store:
             raise
         finally:
             self.transaction_depth -= 1
+
+    def _try_write_without_lock_wait[T](self, write: Callable[[], T]) -> T:
+        # This connection stays on its owning thread, and there is no await while the
+        # setting is overridden or while write() holds a transaction.
+        timeout_ms = int(self.connection.execute("PRAGMA busy_timeout").fetchone()[0])
+        self.connection.execute("PRAGMA busy_timeout=0")
+        try:
+            return write()
+        finally:
+            self.connection.execute(f"PRAGMA busy_timeout={timeout_ms}")
+
+    async def retry_write[T](self, write: Callable[[], T]) -> T:
+        """Try a short, synchronous write; wait asynchronously only for lock contention."""
+        for delay in _SQLITE_RETRY_DELAYS_SECONDS:
+            try:
+                return self._try_write_without_lock_wait(write)
+            except sqlite3.OperationalError as exc:
+                if not is_sqlite_locked(exc):
+                    raise
+                await asyncio.sleep(delay)
+        return self._try_write_without_lock_wait(write)
 
     def close(self) -> None:
         self.connection.close()

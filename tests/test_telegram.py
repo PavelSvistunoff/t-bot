@@ -1,4 +1,7 @@
+import asyncio
 import sqlite3
+from contextlib import asynccontextmanager
+from threading import Event, Thread
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -363,3 +366,104 @@ async def test_message_routing_preserves_shortcuts_and_delivers_only_once(
         if command_text is None:
             assert not messages
     context.bot.send_message.assert_not_awaited()
+
+
+@asynccontextmanager
+async def _hold_real_writer_lock(store):
+    lock_acquired = Event()
+    loop_alive = Event()
+    writer_results = []
+
+    def hold_writer_lock():
+        with sqlite3.connect(store.path) as other:
+            other.execute("BEGIN IMMEDIATE")
+            lock_acquired.set()
+            writer_results.append(loop_alive.wait(timeout=1.0))
+            other.rollback()
+
+    writer = Thread(target=hold_writer_lock)
+    writer.start()
+    try:
+        assert await asyncio.to_thread(lock_acquired.wait, 2)
+        yield loop_alive, writer_results
+    finally:
+        loop_alive.set()
+        await asyncio.to_thread(writer.join, 2)
+
+
+async def test_cancel_waits_for_real_writer_lock_without_freezing_event_loop(outbox_adapter, store):
+    job_id, command_id, chat_id = 805, 806, -50
+    outbox_adapter.jobs.submit(job_id, 1, chat_id, "queued in a different conversation")
+    context = SimpleNamespace(bot=SimpleNamespace(username="MyBot", send_message=AsyncMock()))
+    update = SimpleNamespace(
+        effective_user=SimpleNamespace(id=1),
+        effective_chat=SimpleNamespace(id=chat_id),
+        effective_message=SimpleNamespace(text=f"/cancel {job_id}"),
+        update_id=command_id,
+    )
+    async with _hold_real_writer_lock(store) as (loop_alive, writer_results):
+        handling = asyncio.create_task(outbox_adapter.handle(update, context))
+        try:
+            await asyncio.sleep(0.02)
+            loop_alive.set()
+            await asyncio.wait_for(handling, 2)
+        finally:
+            if not handling.done():
+                handling.cancel()
+                await asyncio.gather(handling, return_exceptions=True)
+
+    assert writer_results == [True], "The bot stalled until a different SQLite writer released"
+    assert store.job(job_id)["status"] == "cancelled"
+    assert [message["text"] for message in store.pending_messages()].count(
+        f"Задачу {job_id} скасовано."
+    ) == 1
+    context.bot.send_message.assert_not_awaited()
+
+
+async def test_confirmed_outbox_delivery_waits_for_real_writer_lock_without_resending(
+    outbox_adapter, store
+):
+    store.notify(-51, "reply already confirmed")
+    async with _hold_real_writer_lock(store) as (loop_alive, writer_results):
+        delivery = asyncio.create_task(outbox_adapter.flush())
+        try:
+            await asyncio.sleep(0.02)
+            loop_alive.set()
+            await asyncio.wait_for(delivery, 2)
+        finally:
+            if not delivery.done():
+                delivery.cancel()
+                await asyncio.gather(delivery, return_exceptions=True)
+
+    assert writer_results == [True]
+    await outbox_adapter.flush()
+    assert store.pending_messages() == []
+    outbox_adapter.application.bot.send_message.assert_awaited_once_with(
+        chat_id=-51, text="reply already confirmed"
+    )
+
+
+async def test_cancel_reports_unconfirmed_status_if_the_database_stays_busy(outbox_adapter, store):
+    job_id, command_id, chat_id = 808, 809, -50
+    outbox_adapter.jobs.submit(job_id, 1, chat_id, "queued")
+    context = SimpleNamespace(bot=SimpleNamespace(username="MyBot", send_message=AsyncMock()))
+    update = SimpleNamespace(
+        effective_user=SimpleNamespace(id=1),
+        effective_chat=SimpleNamespace(id=chat_id),
+        effective_message=SimpleNamespace(text=f"/cancel {job_id}"),
+        update_id=command_id,
+    )
+    original_timeout = store.connection.execute("PRAGMA busy_timeout").fetchone()[0]
+    with sqlite3.connect(store.path) as other:
+        other.execute("BEGIN IMMEDIATE")
+        await asyncio.wait_for(outbox_adapter.handle(update, context), 1)
+        other.rollback()
+
+    assert store.connection.execute("PRAGMA busy_timeout").fetchone()[0] == original_timeout
+    assert not store.has_update(command_id)
+    assert store.job(job_id)["status"] == "queued"
+    context.bot.send_message.assert_awaited_once()
+    assert "Не вдалося підтвердити" in context.bot.send_message.await_args.kwargs["text"]
+
+    await outbox_adapter.handle(update, context)
+    assert store.job(job_id)["status"] == "cancelled"
