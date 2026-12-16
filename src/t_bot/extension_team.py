@@ -9,6 +9,7 @@ import os
 import stat
 import tempfile
 from collections.abc import Awaitable, Callable
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Protocol
 from uuid import uuid4
@@ -40,6 +41,7 @@ from t_bot.web_search import WebSearch
 from t_bot.webpage import WebpageReader
 
 logger = logging.getLogger(__name__)
+_REWORK_LABELS = {"qa": "QA", "pm": "PM", "developer": "Developer"}
 
 SPEC_SCHEMA: dict = {
     "type": "object",
@@ -164,6 +166,76 @@ def _fresh_implementation_feedback(execution: dict) -> dict:
             },
         },
     }
+
+
+@dataclass(slots=True)
+class _RoundState:
+    """Working state kept separate from the build's persisted report."""
+
+    specification: dict
+    target: str
+    feedback: dict
+    candidate: dict = field(default_factory=dict)
+    last_valid_candidate: dict = field(default_factory=dict)
+    tests: str = ""
+
+    @classmethod
+    def from_specification_audit(cls, specification: dict, audit: dict) -> "_RoundState":
+        if audit["passed"]:
+            return cls(specification, target="developer", feedback={})
+        return cls(specification, target="pm", feedback={"specification": audit})
+
+    def can_start_fresh(self, remaining_calls: int) -> bool:
+        return (
+            self.target == "developer"
+            and _has_executed_qa_failures(self.feedback.get("execution", {}))
+            and bool(self.tests)
+            and remaining_calls >= 3
+        )
+
+    def start_fresh_candidate(self) -> None:
+        # Keep the failing QA suite and the last validated candidate for the report.
+        self.candidate = {}
+        self.feedback = _fresh_implementation_feedback(self.feedback["execution"])
+
+    def apply_specification_revision(self, specification: dict) -> None:
+        self.specification = specification
+        self.target = "developer"
+        self.tests = ""
+
+
+@dataclass(frozen=True, slots=True)
+class _QaAssessment:
+    execution: dict
+    image_contract: dict
+    triage: dict | None
+
+    @property
+    def approved(self) -> bool:
+        return (
+            self.triage is not None
+            and self.execution.get("passed") is True
+            and self.triage["decision"] == "approve"
+        )
+
+    def rework_label(self, target: str) -> str:
+        if self.triage is None:
+            return "PM" if target == "pm" else "QA"
+        return "QA" if target == "qa" else target.capitalize()
+
+    @property
+    def target(self) -> str:
+        if self.triage is None:
+            return "qa"
+        decision = self.triage["decision"]
+        return "developer" if decision == "approve" else decision
+
+    @property
+    def feedback(self) -> dict:
+        feedback = {"execution": self.execution}
+        if self.triage is not None:
+            feedback["qa"] = self.triage
+        return feedback
 
 
 class _RoleCall(Protocol):
@@ -314,6 +386,26 @@ class _RoleStages:
             REVIEW_SCHEMA,
             "qa_triage",
         )
+
+    async def assess_qa(
+        self,
+        state: _RoundState,
+        execute_qa_suite: Callable[[_RoundState], Awaitable[tuple[dict, dict]]],
+        *,
+        reuse_tests: bool,
+    ) -> _QaAssessment:
+        # A fresh candidate must still pass the same failed suite.
+        if not reuse_tests:
+            state.tests = await self.write_qa_suite(
+                state.specification, state.candidate, state.feedback, state.tests
+            )
+        execution, contract = await execute_qa_suite(state)
+        if execution.get("target") == "qa":
+            return _QaAssessment(execution, contract, triage=None)
+        triage = await self.triage_qa_results(
+            state.specification, state.candidate, state.tests, execution, contract
+        )
+        return _QaAssessment(execution, contract, triage)
 
 
 class TeamFailure(BotError):
@@ -490,6 +582,160 @@ class ExtensionTeam:
             )
         return research, pages
 
+    async def _validate_developer_proposal(
+        self,
+        state: _RoundState,
+        proposal: dict,
+        validate: Callable[[dict], Awaitable[dict]],
+        journal: RunJournal,
+    ) -> bool:
+        """Store the attempt separately; restore the last valid candidate on rejection."""
+        await journal.checkpoint(attempt_candidate=proposal)
+        journal.reporter.emit(DevelopmentEvent("validation", "started", journal.build_id))
+        try:
+            state.candidate = await validate(proposal)
+            state.last_valid_candidate = copy.deepcopy(state.candidate)
+            await journal.checkpoint(
+                last_valid_candidate=state.last_valid_candidate,
+                candidate=copy.deepcopy(state.candidate),
+            )
+            await journal.record(
+                "Validation",
+                {"passed": True, "smoke_result": state.candidate.get("smoke_result")},
+            )
+            await journal.advance_progress(1, "candidate_validated")
+            journal.reporter.emit(DevelopmentEvent("validation", "completed", journal.build_id))
+        except (BotError, ValueError, OSError) as exc:
+            state.candidate = copy.deepcopy(state.last_valid_candidate)
+            state.feedback = {"validation_error": str(exc)[-3000:]}
+            await journal.record(
+                "Validation",
+                state.feedback,
+                report_fields={"candidate": state.candidate or proposal},
+            )
+            return False
+        return True
+
+    async def _approve_candidate(
+        self,
+        state: _RoundState,
+        qa: _QaAssessment,
+        review: dict,
+        journal: RunJournal,
+    ) -> dict:
+        """Record approval without installing or activating the candidate."""
+        await journal.record(
+            "SupervisorDecision",
+            {
+                "mode": "python",
+                "action": "activate",
+                "reason": "Тести пройшли; QA та Reviewer схвалили результат.",
+                "tests_run": qa.execution["tests_run"],
+            },
+        )
+        await journal.checkpoint(
+            status="approved", stage="completed", candidate=state.candidate, tests=state.tests
+        )
+        return {
+            "candidate": state.candidate,
+            "tests": state.tests,
+            "team_run_id": journal.build_id,
+            "qa": qa.execution,
+            "review": review,
+            "qa_triage": qa.triage,
+        }
+
+    async def _choose_rework_route(
+        self,
+        supervisor: DevelopmentSupervisor,
+        journal: RunJournal,
+        evidence: dict,
+        proposed: str,
+        *,
+        candidate: dict | None = None,
+        tests: str = "",
+        phase: str = "",
+    ) -> str:
+        state = (
+            {"phase": phase, **artifact_fingerprint(candidate, tests)}
+            if candidate is not None
+            else None
+        )
+        escalation = supervisor.observe_rework(evidence, proposed, state, journal.milestone)
+        if escalation is None:
+            return proposed
+        if escalation["stage"] == "NoProgress":
+            await journal.record("NoProgress", escalation)
+            raise BotError(
+                "Немає прогресу між версіями коду та тестів: "
+                f"{escalation['failed_rounds']} раундів без нового контрольного етапу. "
+                "Supervisor зупинив роботу; артефакти збережено."
+            )
+        await journal.record("Stagnation", escalation)
+        if escalation["stop"]:
+            artifacts = (
+                "Останній валідний кандидат і всі спроби збережено."
+                if journal.last_valid_candidate
+                else "Кандидата ще не створено; ТЗ і всі спроби збережено."
+            )
+            raise BotError(
+                "Зациклення: повторюються однакові помилки після доопрацювань. " + artifacts
+            )
+        return escalation["target"]
+
+    async def _check_revised_specification(
+        self,
+        request: str,
+        specification: dict,
+        reference_values: Callable[[dict, str, dict], Awaitable[dict]] | None,
+        journal: RunJournal,
+    ) -> None:
+        current_candidate = journal.last_valid_candidate
+        oracle = (
+            await reference_values(current_candidate, "", specification)
+            if reference_values is not None and current_candidate
+            else {}
+        )
+        audit = audit_specification(
+            request,
+            specification,
+            semantics=oracle.get("semantics"),
+            references=oracle.get("values"),
+        )
+        await journal.record("SpecificationAudit", audit)
+        if not audit["passed"]:
+            raise BotError(
+                "ТЗ не виправлено. Змініть конкретні пункти з corrections, "
+                "не додавайте протилежні твердження в інші розділи. "
+                + json.dumps(audit, ensure_ascii=False)
+            )
+
+    async def _execute_qa_suite(
+        self,
+        request: str,
+        state: _RoundState,
+        execute_tests: Callable[[dict, str], Awaitable[dict]],
+        journal: RunJournal,
+    ) -> tuple[dict, dict]:
+        await journal.checkpoint(candidate=state.candidate, tests=state.tests)
+        contract = image_contract(request, state.specification)
+        journal.reporter.emit(DevelopmentEvent("qa_execute", "started", journal.build_id))
+        execution = await execute_tests(state.candidate, state.tests)
+        await journal.record("QAExecution", execution)
+        if execution.get("tests_run", 0) > 0:
+            await journal.advance_progress(2, "tests_executed")
+        if execution.get("passed"):
+            await journal.advance_progress(3, "tests_passed")
+        journal.reporter.emit(
+            DevelopmentEvent(
+                "qa_execute",
+                "completed" if execution.get("passed") else "failed",
+                journal.build_id,
+                detail=f"Виконано тестів: {execution.get('tests_run', 0)}.",
+            )
+        )
+        return execution, contract
+
     async def run(
         self,
         *,
@@ -529,94 +775,14 @@ class ExtensionTeam:
             self.settings.extension_team_no_progress_limit,
         )
         reviewer = ReviewCoordinator(request, supervisor, role_runner, journal)
-        milestone = 0
-
-        async def advance_progress(level: int, stage: str) -> None:
-            nonlocal milestone
-            if level > milestone:
-                milestone = level
-                report["progress"] = {"milestone": level, "stage": stage}
-                await record("Milestone", report["progress"])
-
-        async def choose_rework_route(
-            evidence: dict,
-            proposed: str,
-            *,
-            candidate: dict | None = None,
-            tests: str = "",
-            phase: str = "",
-        ) -> str:
-            state = (
-                {"phase": phase, **artifact_fingerprint(candidate, tests)}
-                if candidate is not None
-                else None
-            )
-            escalation = supervisor.observe_rework(evidence, proposed, state, milestone)
-            if escalation is None:
-                return proposed
-            if escalation["stage"] == "NoProgress":
-                await record("NoProgress", escalation)
-                raise BotError(
-                    "Немає прогресу між версіями коду та тестів: "
-                    f"{escalation['failed_rounds']} раундів без нового контрольного етапу. "
-                    "Supervisor зупинив роботу; артефакти збережено."
-                )
-            await record("Stagnation", escalation)
-            if escalation["stop"]:
-                artifacts = (
-                    "Останній валідний кандидат і всі спроби збережено."
-                    if report.get("last_valid_candidate")
-                    else "Кандидата ще не створено; ТЗ і всі спроби збережено."
-                )
-                raise BotError(
-                    "Зациклення: повторюються однакові помилки після доопрацювань. " + artifacts
-                )
-            return escalation["target"]
 
         async def check_specification(specification: dict) -> None:
-            current_candidate = report.get("last_valid_candidate")
-            oracle = (
-                await reference_values(current_candidate, "", specification)
-                if reference_values is not None and current_candidate
-                else {}
+            await self._check_revised_specification(
+                request, specification, reference_values, journal
             )
-            audit = audit_specification(
-                request,
-                specification,
-                semantics=oracle.get("semantics"),
-                references=oracle.get("values"),
-            )
-            await record("SpecificationAudit", audit)
-            if not audit["passed"]:
-                raise BotError(
-                    "ТЗ не виправлено. Змініть конкретні пункти з corrections, "
-                    "не додавайте протилежні твердження в інші розділи. "
-                    + json.dumps(audit, ensure_ascii=False)
-                )
 
-        async def execute_qa_suite(
-            final_spec: dict, candidate: dict, tests: str
-        ) -> tuple[dict, dict]:
-            report["candidate"] = candidate
-            report["tests"] = tests
-            await self.save(report)
-            contract = image_contract(request, final_spec)
-            reporter.emit(DevelopmentEvent("qa_execute", "started", report["id"]))
-            execution = await execute_tests(candidate, tests)
-            await record("QAExecution", execution)
-            if execution.get("tests_run", 0) > 0:
-                await advance_progress(2, "tests_executed")
-            if execution.get("passed"):
-                await advance_progress(3, "tests_passed")
-            reporter.emit(
-                DevelopmentEvent(
-                    "qa_execute",
-                    "completed" if execution.get("passed") else "failed",
-                    report["id"],
-                    detail=f"Виконано тестів: {execution.get('tests_run', 0)}.",
-                )
-            )
-            return execution, contract
+        async def execute_qa_suite(state: _RoundState) -> tuple[dict, dict]:
+            return await self._execute_qa_suite(request, state, execute_tests, journal)
 
         async def review_candidate_code(
             final_spec: dict, candidate: dict, contract: dict, execution: dict, triage: dict
@@ -649,6 +815,23 @@ class ExtensionTeam:
 
         stages = _RoleStages(request, ask_role)
 
+        def emit_rework(round_number: int, target_label: str) -> None:
+            reporter.emit(
+                DevelopmentEvent(
+                    "rework",
+                    "rework",
+                    report["id"],
+                    detail=f"Передано {target_label}. Раунд {round_number}.",
+                )
+            )
+
+        async def record_rework(state: _RoundState, round_number: int, *, label: str) -> None:
+            await record(
+                "Rework",
+                {"target": state.target, "round": round_number, "feedback": state.feedback},
+            )
+            emit_rework(round_number, label)
+
         async def gather_evidence(queries: list[str]) -> tuple[list[dict], list[dict]]:
             return await self._research(request, queries, report["id"], reporter, record)
 
@@ -664,31 +847,17 @@ class ExtensionTeam:
                 clean_code = (
                     await asyncio.to_thread(guidelines.read_text) if guidelines.is_file() else ""
                 )
-                feedback: dict = {}
-                candidate: dict = {}
-                last_valid: dict = {}
-                tests = ""
                 specification_audit = audit_specification(request, final_spec)
                 await record("SpecificationAudit", specification_audit)
-                route = "developer" if specification_audit["passed"] else "pm"
-                feedback = (
-                    {} if specification_audit["passed"] else {"specification": specification_audit}
-                )
+                state = _RoundState.from_specification_audit(final_spec, specification_audit)
                 ordinary_rounds = self.settings.extension_team_max_rounds
                 recovery_rounds = int(self.settings.extension_team_recovery_enabled)
-                for iteration in range(ordinary_rounds + recovery_rounds):
-                    recovery_model = None
-                    recovering = iteration == ordinary_rounds
+                for round_number in range(1, ordinary_rounds + recovery_rounds + 1):
+                    recovering = round_number > ordinary_rounds
+                    preferred_model = None
                     if recovering:
-                        execution = feedback.get("execution", {})
-                        # Retry only a concrete, executed failure, not infrastructure trouble
-                        # or a deliberate supervisor stop. All budgets still apply.
-                        if (
-                            route != "developer"
-                            or not _has_executed_qa_failures(execution)
-                            or not tests
-                            or self.settings.extension_team_max_calls - report["calls"] < 3
-                        ):
+                        remaining_calls = self.settings.extension_team_max_calls - report["calls"]
+                        if not state.can_start_fresh(remaining_calls):
                             break
                         await record(
                             "Recovery",
@@ -702,194 +871,89 @@ class ExtensionTeam:
                                 detail="Нова реалізація врахує попередній результат QA.",
                             )
                         )
-                        # Keep the verified spec and persisted artifacts, but don't ask
-                        # Developer to patch the same candidate again.
-                        candidate = {}
-                        feedback = _fresh_implementation_feedback(execution)
-                        recovery_model = next(
-                            (
-                                name
-                                for name in self.settings.extension_team_fallback_models
-                                if name != model
-                            ),
-                            None,
+                        state.start_fresh_candidate()
+                        preferred_model = role_runner.first_configured_fallback()
+
+                    if state.target == "pm":
+                        specification = await stages.revise_specification(
+                            state.specification, state.feedback, check_specification
                         )
-                    if route == "pm":
-                        final_spec = await stages.revise_specification(
-                            final_spec, feedback, check_specification
-                        )
-                        report["final_spec"] = final_spec
-                        report["spec_revisions"].append(copy.deepcopy(final_spec))
+                        report["final_spec"] = specification
+                        report["spec_revisions"].append(copy.deepcopy(specification))
                         await self.save(report)
-                        route = "developer"
-                        tests = ""
-                    if route == "developer":
+                        state.apply_specification_revision(specification)
+
+                    if state.target == "developer":
                         proposal = await ask_role(
                             "Developer",
                             developer_context
                             + "\nFINAL TECHNICAL TASK:\n"
-                            + json.dumps(final_spec)
+                            + json.dumps(state.specification)
                             + "\nREPOSITORY CLEAN CODE RULES:\n"
                             + clean_code[:20000]
                             + "\nPREVIOUS SOURCE AND FEEDBACK:\n"
-                            + json.dumps({"candidate": candidate, "feedback": feedback}),
+                            + json.dumps(
+                                {"candidate": state.candidate, "feedback": state.feedback}
+                            ),
                             developer_schema,
                             "developer",
-                            preferred_model=recovery_model,
+                            preferred_model=preferred_model,
                         )
-                        report["attempt_candidate"] = proposal
-                        await self.save(report)
-                        reporter.emit(DevelopmentEvent("validation", "started", report["id"]))
-                        try:
-                            candidate = await validate(proposal)
-                            last_valid = copy.deepcopy(candidate)
-                            report["last_valid_candidate"] = last_valid
-                            report["candidate"] = copy.deepcopy(candidate)
-                            await self.save(report)
-                            await record(
-                                "Validation",
-                                {
-                                    "passed": True,
-                                    "smoke_result": candidate.get("smoke_result"),
-                                },
-                            )
-                            await advance_progress(1, "candidate_validated")
-                            reporter.emit(DevelopmentEvent("validation", "completed", report["id"]))
-                        except (BotError, ValueError, OSError) as exc:
-                            candidate = copy.deepcopy(last_valid)
-                            feedback = {"validation_error": str(exc)[-3000:]}
-                            report["candidate"] = candidate or proposal
-                            await record("Validation", feedback)
-                            route = await choose_rework_route(
-                                feedback,
+                        if not await self._validate_developer_proposal(
+                            state, proposal, validate, journal
+                        ):
+                            target = await self._choose_rework_route(
+                                supervisor,
+                                journal,
+                                state.feedback,
                                 "developer",
                                 candidate=proposal,
                                 phase="validation",
                             )
-                            if route == "qa":
-                                route = "pm"
+                            state.target = "pm" if target == "qa" else target
                             reporter.emit(DevelopmentEvent("validation", "failed", report["id"]))
-                            reporter.emit(
-                                DevelopmentEvent(
-                                    "rework",
-                                    "rework",
-                                    report["id"],
-                                    detail=f"Передано {'PM' if route == 'pm' else 'Developer'}. "
-                                    f"Раунд {iteration + 1}.",
-                                )
-                            )
+                            emit_rework(round_number, "PM" if state.target == "pm" else "Developer")
                             continue
-                    # Recovery reuses the failed suite; rewriting it could mask the defect.
-                    if not recovering:
-                        tests = await stages.write_qa_suite(final_spec, candidate, feedback, tests)
-                    execution, contract = await execute_qa_suite(final_spec, candidate, tests)
-                    if execution.get("target") == "qa":
-                        route = await choose_rework_route(
+
+                    qa = await stages.assess_qa(state, execute_qa_suite, reuse_tests=recovering)
+                    triage = qa.triage
+                    execution = qa.execution
+                    if triage is None or not qa.approved:
+                        # Routing evidence is the actual execution; model commentary is feedback.
+                        state.target = await self._choose_rework_route(
+                            supervisor,
+                            journal,
                             execution,
-                            "qa",
-                            candidate=candidate,
-                            tests=tests,
+                            qa.target,
+                            candidate=state.candidate,
+                            tests=state.tests,
                             phase="qa_execution",
                         )
-                        feedback = {"execution": execution}
-                        await record(
-                            "Rework",
-                            {"target": route, "round": iteration + 1, "feedback": feedback},
-                        )
-                        reporter.emit(
-                            DevelopmentEvent(
-                                "rework",
-                                "rework",
-                                report["id"],
-                                detail=f"Передано {'PM' if route == 'pm' else 'QA'}. "
-                                f"Раунд {iteration + 1}.",
-                            )
-                        )
-                        continue
-                    triage = await stages.triage_qa_results(
-                        final_spec, candidate, tests, execution, contract
-                    )
-                    if execution.get("passed") is not True or triage["decision"] != "approve":
-                        feedback = {"execution": execution, "qa": triage}
-                        proposed = (
-                            triage["decision"] if triage["decision"] != "approve" else "developer"
-                        )
-                        route = await choose_rework_route(
-                            execution,
-                            proposed,
-                            candidate=candidate,
-                            tests=tests,
-                            phase="qa_execution",
-                        )
-                        await record(
-                            "Rework",
-                            {"target": route, "round": iteration + 1, "feedback": feedback},
-                        )
-                        reporter.emit(
-                            DevelopmentEvent(
-                                "rework",
-                                "rework",
-                                report["id"],
-                                detail=f"Передано {route.capitalize() if route != 'qa' else 'QA'}. "
-                                f"Раунд {iteration + 1}.",
-                            )
+                        state.feedback = qa.feedback
+                        await record_rework(
+                            state, round_number, label=qa.rework_label(state.target)
                         )
                         continue
 
                     review, review_route = await review_candidate_code(
-                        final_spec, candidate, contract, execution, triage
+                        state.specification, state.candidate, qa.image_contract, execution, triage
                     )
-                    feedback = {"execution": execution, "qa": triage, "review": review}
+                    state.feedback = {**qa.feedback, "review": review}
                     if supervisor.may_activate(execution, triage, review):
-                        await record(
-                            "SupervisorDecision",
-                            {
-                                "mode": "python",
-                                "action": "activate",
-                                "reason": "Тести пройшли; QA та Reviewer схвалили результат.",
-                                "tests_run": execution["tests_run"],
-                            },
-                        )
-                        report.update(
-                            status="approved", stage="completed", candidate=candidate, tests=tests
-                        )
-                        await self.save(report)
-                        return {
-                            "candidate": candidate,
-                            "tests": tests,
-                            "team_run_id": report["id"],
-                            "qa": execution,
-                            "review": review,
-                            "qa_triage": triage,
-                        }
-                    route = (
-                        "pm"
-                        if "pm" in {review["decision"], triage["decision"]}
-                        else review["decision"]
-                    )
-                    if route == "approve":
-                        route = (
-                            triage["decision"] if triage["decision"] != "approve" else "developer"
-                        )
-                    route = await choose_rework_route(
+                        return await self._approve_candidate(state, qa, review, journal)
+
+                    # Only a passing execution and approved QA can reach code review.
+                    proposed = review["decision"]
+                    state.target = await self._choose_rework_route(
+                        supervisor,
+                        journal,
                         execution,
-                        review_route or route,
-                        candidate=candidate,
-                        tests=tests,
-                        phase="code_review" if execution.get("passed") else "qa_execution",
+                        review_route or ("developer" if proposed == "approve" else proposed),
+                        candidate=state.candidate,
+                        tests=state.tests,
+                        phase="code_review",
                     )
-                    await record(
-                        "Rework", {"target": route, "round": iteration + 1, "feedback": feedback}
-                    )
-                    target = {"qa": "QA", "pm": "PM", "developer": "Developer"}[route]
-                    reporter.emit(
-                        DevelopmentEvent(
-                            "rework",
-                            "rework",
-                            report["id"],
-                            detail=f"Передано {target}. Раунд {iteration + 1}.",
-                        )
-                    )
+                    await record_rework(state, round_number, label=_REWORK_LABELS[state.target])
                 raise BotError(
                     "Вичерпано раунди доопрацювання; QA або reviewer не підтвердили якість."
                 )

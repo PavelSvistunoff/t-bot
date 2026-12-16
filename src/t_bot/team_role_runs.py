@@ -33,6 +33,7 @@ class RunJournal:
         self._report = report
         self.reporter = reporter
         self._save = save
+        self._milestone = 0
 
     @property
     def build_id(self) -> str:
@@ -42,6 +43,21 @@ class RunJournal:
     def progress(self) -> dict | None:
         return self._report.get("progress")
 
+    @property
+    def milestone(self) -> int:
+        return self._milestone
+
+    @property
+    def last_valid_candidate(self) -> dict | None:
+        return self._report.get("last_valid_candidate")
+
+    async def advance_progress(self, level: int, stage: str) -> None:
+        if level <= self._milestone:
+            return
+        self._milestone = level
+        progress = {"milestone": level, "stage": stage}
+        await self.record("Milestone", progress, report_fields={"progress": progress})
+
     async def reserve_role_call(self, role: str, max_calls: int) -> None:
         if self._report["calls"] >= max_calls:
             raise BotError("Вичерпано бюджет викликів команди.")
@@ -49,7 +65,13 @@ class RunJournal:
         self._report["stage"] = role
         await self._save(self._report)
 
-    async def record(self, stage: str, data: dict) -> None:
+    async def checkpoint(self, **fields: object) -> None:
+        self._report.update(fields)
+        await self._save(self._report)
+
+    async def record(self, stage: str, data: dict, *, report_fields: dict | None = None) -> None:
+        if report_fields is not None:
+            self._report.update(report_fields)
         self._report["stage"] = stage
         self._report["events"].append({"stage": stage, "data": data})
         await self._save(self._report)
@@ -87,10 +109,20 @@ class RoleRunner:
         ]
         return sorted(alternatives, key=lambda name: ("coder" not in name.casefold(), name))
 
+    def first_configured_fallback(self) -> str | None:
+        return next(
+            (
+                name
+                for name in self.settings.extension_team_fallback_models
+                if name != self.default_model
+            ),
+            None,
+        )
+
     async def reviewer_repair_model(self) -> str:
-        for name in self.settings.extension_team_fallback_models:
-            if name != self.default_model:
-                return name
+        fallback = self.first_configured_fallback()
+        if fallback is not None:
+            return fallback
         alternatives = await self._discover_alternatives()
         return alternatives[0] if alternatives else self.default_model
 

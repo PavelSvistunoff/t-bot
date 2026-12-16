@@ -642,3 +642,64 @@ async def test_activation_records_failure_on_the_approved_build(
     assert progress[-1].phase == "activation" and progress[-1].status == report["status"]
     assert not extensions.records()
     install.assert_awaited_once()
+
+
+@pytest.mark.parametrize("rework_target", ["qa", "pm"])
+async def test_rework_preserves_or_resets_the_suite_at_the_correct_boundary(
+    components, settings, monkeypatch, rework_target
+):
+    _, extensions, _, _ = components
+    team = extensions.team
+    settings.extension_team_max_rounds = 2
+    research(team, monkeypatch)
+    development_contexts = []
+    previous_suites = []
+    pm_revisions = []
+    executions = []
+
+    async def ask(role, model, context, schema):
+        fields = schema["properties"]
+        if role == "Developer":
+            development_contexts.append(context)
+            return artifact()
+        data = json.JSONDecoder().raw_decode(context)[0] if context.startswith("{") else {}
+        if role == "PM" and "current_spec" in data:
+            pm_revisions.append(data)
+            return {**spec(), "acceptance": ["Verify doubling an integer exactly"]}
+        if role == "QA" and "tests" in fields:
+            previous_suites.append(data["previous_tests"])
+            return {"tests": TESTS, "notes": "Independent suite"}
+        if role == "QA":
+            decision = "approve" if data["test_results"]["passed"] else rework_target
+            return {"decision": decision, "findings": []}
+        if role == "Reviewer":
+            return {"decision": "approve", "findings": []}
+        if "queries" in fields:
+            return {"queries": ["Python docs"]}
+        return spec()
+
+    async def execute(candidate, tests):
+        executions.append(candidate["source"])
+        return {"passed": len(executions) == 2, "tests_run": 3, "failures": []}
+
+    monkeypatch.setattr(team.roles, "ask", ask)
+    result = await team.run(
+        request="Double",
+        extension_id="doubler",
+        user_id=1,
+        model="fake",
+        developer_context="Implement",
+        developer_schema={"properties": {}},
+        validate=AsyncMock(side_effect=lambda candidate: candidate),
+        execute_tests=execute,
+    )
+
+    report = team.report(result["team_run_id"], 1)
+    assert report["status"] == "approved"
+    assert [
+        event["data"]["target"] for event in report["events"] if event["stage"] == "Rework"
+    ] == [rework_target]
+    assert previous_suites == ["", "" if rework_target == "pm" else TESTS]
+    assert len(development_contexts) == (2 if rework_target == "pm" else 1)
+    assert len(pm_revisions) == int(rework_target == "pm")
+    assert executions == [SOURCE, SOURCE]
