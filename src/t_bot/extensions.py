@@ -3,7 +3,6 @@
 import ast
 import asyncio
 import hashlib
-import json
 import os
 import re
 import shutil
@@ -21,6 +20,9 @@ from t_bot.config import Settings
 from t_bot.dependencies import validate_requests
 from t_bot.development_progress import DevelopmentEvent, ProgressCallback, ProgressReporter
 from t_bot.errors import BotError
+from t_bot.extension_generation import AGENT_TEMPLATE as AGENT_TEMPLATE
+from t_bot.extension_generation import TOOL_TEMPLATE as TOOL_TEMPLATE
+from t_bot.extension_generation import GenerationContract
 from t_bot.extension_team import ExtensionTeam, TeamFailure
 from t_bot.image_quality import IMAGE_SUFFIXES, image_contract, random_image_request
 from t_bot.manifest import Manifest
@@ -28,23 +30,6 @@ from t_bot.ollama import Ollama
 from t_bot.qa_expectations import math_expressions, math_semantics
 from t_bot.sandbox import Sandbox
 from t_bot.store import Store
-
-TOOL_TEMPLATE = '''def invoke(payload: dict) -> dict:
-    """Describe this operation and its returned fields."""
-    return {"result": payload["text"].upper()}
-'''
-AGENT_TEMPLATE = """from google.adk.agents import LlmAgent
-from google.adk.models.lite_llm import LiteLlm
-
-
-def build_agent(model: str, api_base: str) -> LlmAgent:
-    return LlmAgent(
-        name="EXTENSION_ID",
-        description="Describe the role",
-        instruction="Describe the task and expected answer",
-        model=LiteLlm(model="ollama_chat/" + model, api_base=api_base),
-    )
-"""
 
 
 class AgentDescription(BaseModel):
@@ -389,179 +374,21 @@ class Extensions:
             )
             base = base.model_copy(update={"dependencies": pins})
         producer = self._resolve_input_producer(request, extension_id, input_from)
-        input_contract = None
-        sample = None
-        if producer is not None:
-            properties = producer.manifest.output_schema.get("properties", {})
-            if "char_frequency" in properties:
-                input_contract = {
-                    "type": "object",
-                    "properties": {"char_frequency": properties["char_frequency"]},
-                    "required": ["char_frequency"],
-                    "additionalProperties": True,
-                }
-                sample = {"char_frequency": {"а": 3, "б": 2, "в": 1}}
-        producer_context = (
-            "This tool consumes the output of existing tool " + producer.manifest.id + ". "
-            "Do NOT recount the input file or import another extension's code. "
-            "Receive its result as payload. The host agent calls the producer first and then "
-            "passes its output to this tool. Producer output schema: "
-            + json.dumps(producer.manifest.output_schema)
-            + ". "
-            if producer is not None
-            else ""
+        contract = GenerationContract.prepare(
+            base,
+            producer.manifest if producer is not None else None,
+            fixed_permissions=permissions is not None,
+            fixed_dependencies=dependencies is not None,
         )
-        if input_contract is not None:
-            base = base.model_copy(update={"input_schema": input_contract, "example": sample})
-            producer_context += (
-                "Use payload['char_frequency'] as the existing frequency data. "
-                "Do not read the original file. Plot letters only (character.isalpha()). "
-                "Save the chart in FILESYSTEM_ROOT and return its relative path. "
-                "For matplotlib use the Agg backend and set MPLCONFIGDIR under TMPDIR. "
-            )
-        template = (
-            TOOL_TEMPLATE if kind == "tool" else AGENT_TEMPLATE.replace("EXTENSION_ID", base.id)
-        )
-        dependency_policy = (
-            f"Allowed pinned packages: {sorted(self.settings.allowed_dependencies)}. "
-            if self.settings.allowed_dependencies
-            else "Any package is allowed; pin every dependency as package==version. "
-        )
-        explicit_dependencies = (
-            f"Required dependencies are fixed by the caller: {base.dependencies}. "
-            "Do not remove, replace or add packages; use these libraries in the source. "
-            if dependencies is not None
-            else "Declare every third-party import in manifest.dependencies with exact versions. "
-        )
-        prompt = (
-            "Generate a Python extension. Return ONE JSON object with keys source and manifest. "
-            "No Markdown. manifest must follow this base; you may change ONLY description, "
-            "input_schema, output_schema, example, example_usage, dependencies, permissions. "
-            "Tools: invoke(payload: dict) -> dict, docstring required; input_schema JSON Schema "
-            "and example must be valid and safe to run during validation. "
-            "Agents: build_agent(model: str, api_base: str) returns LlmAgent with LiteLlm "
-            "ollama_chat/model. Only name, description, instruction, model constructor fields. "
-            "No callbacks, sub_agents or tools in source; relationships are supplied by manifest. "
-            "Host files outside the workspace are forbidden. All extensions have network and DNS "
-            "access by default, even without permissions=['network'] or with permissions=[]. "
-            "Always set a finite HTTP timeout and handle failures explicitly; never report fake "
-            "zero measurements as successful data. Use the real API field names. "
-            "All extensions have persistent workspace access by default, even with permissions=[]. "
-            "The working directory is FILESYSTEM_ROOT: open('example.txt') reads a file there. "
-            "os.environ['FILESYSTEM_ROOT'] provides its absolute path. Do not prefix relative "
-            "file paths with workspace/; paths are relative to FILESYSTEM_ROOT itself. "
-            "Save returned images in FILESYSTEM_ROOT with unique filenames; return their relative "
-            "file_path. TMPDIR is deleted after each call and is never a deliverable location. "
-            "Random image features must affect rendered pixels, not just filenames. "
-            "Keep canvas dimensions separate from head/feature geometry. "
-            "Use TMPDIR for temporary files. Validation runs the example: "
-            "keep it safe and avoid modifying existing user files. "
-            "Standard-library modules (math, json, typing, sys, pathlib) are already built in; "
-            "never add them to pip dependencies. For SymPy use is_real/is_finite; "
-            "Float has no is_nan attribute. Parse untrusted expressions via whitelisted AST "
-            "constructors, not sympify/parse_expr on arbitrary strings. "
-            "No dependencies unless explicitly needed; "
-            f"{dependency_policy}{explicit_dependencies}{producer_context}"
-            f"Base manifest: {base.model_dump_json()}. Template:\n{template}\n"
-            f"User request: {request}"
-        )
-        schema: dict = {
-            "type": "object",
-            "properties": {"source": {"type": "string"}, "manifest": Manifest.model_json_schema()},
-            "required": ["source", "manifest"],
-            "additionalProperties": False,
-        }
-        for field in ("id", "kind", "version", "parent", "model", "entrypoint"):
-            schema["properties"]["manifest"]["properties"][field] = {"const": getattr(base, field)}
-        if permissions is not None:
-            schema["properties"]["manifest"]["properties"]["permissions"] = {
-                "const": base.permissions
-            }
-        if dependencies is not None:
-            schema["properties"]["manifest"]["properties"]["dependencies"] = {
-                "const": base.dependencies
-            }
-        if input_contract is not None:
-            for key in ("input_schema", "example"):
-                schema["properties"]["manifest"]["properties"][key] = {"const": getattr(base, key)}
 
         async def reference_values(generated: dict, _tests: str, spec: dict) -> dict:
-            manifest = generated["manifest"]
-            semantics = math_semantics(request, manifest)
-            oracle = {"semantics": semantics, "values": {}}
-            if semantics == "sympy":
-                expressions = math_expressions(spec, manifest.get("example", {}))
-                oracle = await self.sandbox.execute(
-                    None, manifest, "reference", {"expressions": expressions}
-                )
-            oracle["image_contract"] = image_contract(request, spec)
-            return oracle
+            return await self._candidate_reference_values(request, generated["manifest"], spec)
 
         async def validate_candidate(generated: dict) -> dict:
-            if permissions is not None:
-                generated["manifest"]["permissions"] = base.permissions
-            if input_contract is not None:
-                generated["manifest"]["input_schema"] = base.input_schema
-                generated["manifest"]["example"] = base.example
-            if dependencies is not None:
-                # Caller-supplied dependencies are authoritative, including an explicit empty list.
-                generated["manifest"]["dependencies"] = base.dependencies
-            candidate = Manifest.model_validate(generated["manifest"])
-            fixed = ("id", "kind", "version", "parent", "model", "entrypoint")
-            if any(getattr(candidate, field) != getattr(base, field) for field in fixed):
-                raise BotError("Генератор змінив обов’язкові поля маніфесту.")
-            with tempfile.TemporaryDirectory(prefix="team-validate-") as temporary:
-                directory = await asyncio.to_thread(Path(temporary).resolve)
-                workspace = directory / "workspace"
-                result = await self.validate_source(
-                    candidate, generated["source"], directory, validation_workspace=workspace
-                )
-                validated = {"manifest": candidate.model_dump(), "source": generated["source"]}
-                if candidate.kind == "tool":
-                    oracle = await reference_values(validated, "", {})
-                    validated["smoke_result"] = verify_smoke_result(
-                        request, candidate.model_dump(), result, oracle
-                    )
-                    path = next(
-                        (
-                            result[key]
-                            for key in ("file_path", "image_path", "path")
-                            if key in result
-                        ),
-                        None,
-                    )
-                    if isinstance(path, str) and Path(path).suffix.casefold() in IMAGE_SUFFIXES:
-                        metadata = await self.sandbox.execute(
-                            None,
-                            candidate.model_dump(),
-                            "inspect_image",
-                            {"path": path},
-                            validation_workspace=workspace,
-                        )
-                        if not metadata["nonblank"]:
-                            raise BotError(
-                                "Зображення порожнє: потрібен намальований вміст, а не лише файл."
-                            )
-                        validated["smoke_result"]["image"] = metadata
-                    if random_image_request(request):
-                        if (
-                            not isinstance(path, str)
-                            or Path(path).suffix.casefold() not in IMAGE_SUFFIXES
-                        ):
-                            raise BotError(
-                                "Генератор має повертати шлях до зображення у FILESYSTEM_ROOT."
-                            )
-                        with tempfile.TemporaryDirectory(prefix="team-images-") as temporary:
-                            directory = Path(temporary)
-                            (directory / "extension.py").write_text(generated["source"])
-                            checks = await self.sandbox.execute(
-                                directory, candidate.model_dump(), "image_probe", {}
-                            )
-                        if not checks["passed"]:
-                            raise BotError(checks["feedback"])
-                        validated["smoke_result"]["image_checks"] = checks
-            return validated
+            return await self._validate_generated_candidate(request, contract, generated)
 
+        prompt = contract.prompt(request, self.settings.allowed_dependencies)
+        schema = contract.schema()
         reporter.emit(DevelopmentEvent("preparation", "completed"))
         build = await self.team.run(
             request=request,
@@ -588,16 +415,78 @@ class Extensions:
             "report_command": "/build " + build["team_run_id"],
             "qa": build["qa"],
             "review": build["review"],
-            "input_from": producer.manifest.id if producer is not None else "",
-            "pipeline": {
-                "producer": producer.manifest.id,
-                "consumer": candidate.id,
-                "input_field": "char_frequency",
-                "delivery_tool": "send_file",
-            }
-            if producer is not None and input_contract is not None
-            else None,
+            "input_from": contract.input_from,
+            "pipeline": contract.composition(candidate.id),
         }
+
+    async def _candidate_reference_values(self, request: str, manifest: dict, spec: dict) -> dict:
+        semantics = math_semantics(request, manifest)
+        oracle = {"semantics": semantics, "values": {}}
+        if semantics == "sympy":
+            expressions = math_expressions(spec, manifest.get("example", {}))
+            oracle = await self.sandbox.execute(
+                None, manifest, "reference", {"expressions": expressions}
+            )
+        oracle["image_contract"] = image_contract(request, spec)
+        return oracle
+
+    async def _validate_generated_candidate(
+        self, request: str, contract: GenerationContract, generated: dict
+    ) -> dict:
+        # Keep the persisted proposal consistent with the caller-owned values we actually test.
+        if contract.overrides:
+            generated["manifest"].update(contract.overrides)
+        candidate = contract.validate_manifest(generated["manifest"])
+        with tempfile.TemporaryDirectory(prefix="team-validate-") as temporary:
+            directory = await asyncio.to_thread(Path(temporary).resolve)
+            workspace = directory / "workspace"
+            source = generated["source"]
+            result = await self.validate_source(
+                candidate, source, directory, validation_workspace=workspace
+            )
+            manifest = candidate.model_dump()
+            validated = {"manifest": manifest, "source": source}
+            if candidate.kind == "tool":
+                oracle = await self._candidate_reference_values(request, manifest, {})
+                smoke_result = verify_smoke_result(request, manifest, result, oracle)
+                smoke_result.update(
+                    await self._image_smoke_checks(request, manifest, source, result, workspace)
+                )
+                validated["smoke_result"] = smoke_result
+            return validated
+
+    async def _image_smoke_checks(
+        self,
+        request: str,
+        manifest: dict,
+        source: str,
+        result: dict,
+        workspace: Path,
+    ) -> dict:
+        image_checks: dict = {}
+        path = next(
+            (result[key] for key in ("file_path", "image_path", "path") if key in result), None
+        )
+        valid_image_path = isinstance(path, str) and Path(path).suffix.casefold() in IMAGE_SUFFIXES
+        if valid_image_path:
+            metadata = await self.sandbox.execute(
+                None, manifest, "inspect_image", {"path": path}, validation_workspace=workspace
+            )
+            if not metadata["nonblank"]:
+                raise BotError("Зображення порожнє: потрібен намальований вміст, а не лише файл.")
+            image_checks["image"] = metadata
+        if not random_image_request(request):
+            return image_checks
+        if not valid_image_path:
+            raise BotError("Генератор має повертати шлях до зображення у FILESYSTEM_ROOT.")
+        with tempfile.TemporaryDirectory(prefix="team-images-") as temporary:
+            directory = Path(temporary)
+            (directory / "extension.py").write_text(source)
+            checks = await self.sandbox.execute(directory, manifest, "image_probe", {})
+        if not checks["passed"]:
+            raise BotError(checks["feedback"])
+        image_checks["image_checks"] = checks
+        return image_checks
 
     def _resolve_input_producer(
         self, request: str, extension_id: str, input_from: str
