@@ -1,5 +1,6 @@
 import asyncio
 import json
+from time import monotonic
 
 import httpx
 
@@ -7,11 +8,14 @@ from t_bot.errors import BotError
 
 # /api/show can carry model metadata, but control-plane responses must remain finite.
 MAX_RESPONSE_BYTES = 8 * 1024 * 1024
+MODEL_CAPABILITY_TTL_SECONDS = 30
 
 
 class Ollama:
     def __init__(self, base_url: str, timeout_seconds: int = 120):
         self.timeout_seconds = timeout_seconds
+        self._verified_model: tuple[str, str] | None = None
+        self._verified_until = 0.0
         self.client = httpx.AsyncClient(
             base_url=base_url,
             timeout=timeout_seconds,
@@ -46,7 +50,7 @@ class Ollama:
                 "Перевірте сервіс, модель і доступну пам’ять."
             ) from exc
 
-    async def models(self) -> list[str]:
+    async def _catalog(self) -> list[dict]:
         data = await self.request("GET", "/api/tags")
         models = data.get("models")
         if not isinstance(models, list) or any(
@@ -54,12 +58,22 @@ class Ollama:
             for model in models
         ):
             raise BotError("Ollama повернула некоректний список моделей.")
-        return [model["name"] for model in models]
+        return models
+
+    async def models(self) -> list[str]:
+        return [model["name"] for model in await self._catalog()]
 
     async def require_model(self, model: str) -> None:
-        models = await self.models()
-        if model not in models:
+        """Check the live catalog; briefly reuse capabilities for an unchanged digest."""
+        entry = next((entry for entry in await self._catalog() if entry["name"] == model), None)
+        if entry is None:
+            self._invalidate(model)
             raise BotError(f"Модель {model} відсутня. Виконайте ollama pull {model} або /models.")
+        digest = entry.get("digest")
+        identity = (model, digest) if isinstance(digest, str) and digest else None
+        if identity and identity == self._verified_model and monotonic() < self._verified_until:
+            return
+        self._invalidate(model)
         info = await self.request("POST", "/api/show", json={"model": model})
         capabilities = info.get("capabilities", ["completion"])
         if not isinstance(capabilities, list) or any(
@@ -68,6 +82,13 @@ class Ollama:
             raise BotError("Ollama повернула некоректний список можливостей моделі.")
         if "completion" not in capabilities:
             raise BotError("Ця модель призначена для embeddings, а не діалогу.")
+        if identity:
+            self._verified_model = identity
+            self._verified_until = monotonic() + MODEL_CAPABILITY_TTL_SECONDS
+
+    def _invalidate(self, model: str) -> None:
+        if self._verified_model and self._verified_model[0] == model:
+            self._verified_model = None
 
     async def generate(
         self,
@@ -78,21 +99,30 @@ class Ollama:
         max_output_tokens: int = 4096,
     ) -> str:
         await self.require_model(model)
-        data = await self.request(
-            "POST",
-            "/api/chat",
-            json={
-                "model": model,
-                "stream": False,
-                "think": False,
-                "format": schema or "json",
-                "messages": [{"role": "user", "content": instruction}],
-                "options": {"temperature": 0.1, "num_ctx": 16384, "num_predict": max_output_tokens},
-            },
-        )
+        try:
+            data = await self.request(
+                "POST",
+                "/api/chat",
+                json={
+                    "model": model,
+                    "stream": False,
+                    "think": False,
+                    "format": schema or "json",
+                    "messages": [{"role": "user", "content": instruction}],
+                    "options": {
+                        "temperature": 0.1,
+                        "num_ctx": 16384,
+                        "num_predict": max_output_tokens,
+                    },
+                },
+            )
+        except BotError:
+            self._invalidate(model)
+            raise
         message = data.get("message")
         content = message.get("content") if isinstance(message, dict) else None
         if not isinstance(content, str) or not content.strip():
+            self._invalidate(model)
             raise BotError(
                 "Модель не повернула код. Виберіть іншу модель або збільште ліміт генерації."
             )

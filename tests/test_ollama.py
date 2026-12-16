@@ -126,3 +126,63 @@ async def test_response_deadline_covers_streaming(monkeypatch):
     finally:
         await client.close()
     assert stream.closed
+
+
+@pytest.mark.parametrize(
+    "change",
+    ["none", "digest", "no_digest", "expired", "missing", "failed_chat", "invalid_chat"],
+)
+async def test_generation_revalidates_installed_models_and_reuses_only_matching_capabilities(
+    change, monkeypatch
+):
+    now = 10.0
+    models = [{"name": "available", "digest": "first"}]
+    calls = []
+    chat_status = 503 if change == "failed_chat" else 200
+    chat_content = "" if change == "invalid_chat" else "{}"
+    monkeypatch.setattr("t_bot.ollama.monotonic", lambda: now)
+
+    def transport(request):
+        calls.append(request.url.path)
+        match request.url.path:
+            case "/api/tags":
+                return httpx.Response(200, json={"models": models})
+            case "/api/show":
+                return httpx.Response(200, json={"capabilities": ["completion"]})
+            case "/api/chat":
+                return httpx.Response(chat_status, json={"message": {"content": chat_content}})
+            case _:
+                raise AssertionError(request.url.path)
+
+    ollama = Ollama("http://localhost:11434")
+    await ollama.close()
+    async with httpx.AsyncClient(
+        base_url="http://localhost:11434", transport=httpx.MockTransport(transport)
+    ) as ollama.client:
+        if change in {"failed_chat", "invalid_chat"}:
+            with pytest.raises(BotError):
+                await ollama.generate("available", "one")
+            chat_status, chat_content = 200, "{}"
+        else:
+            assert await ollama.generate("available", "one") == "{}"
+        assert calls == ["/api/tags", "/api/show", "/api/chat"]
+        calls.clear()
+
+        if change == "missing":
+            models.clear()
+            with pytest.raises(BotError, match="відсутня"):
+                await ollama.generate("available", "two")
+            assert calls == ["/api/tags"]
+            return
+        if change == "digest":
+            models[0]["digest"] = "second"
+        if change == "no_digest":
+            models[0].pop("digest")
+        if change == "expired":
+            now += 30
+
+        assert await ollama.generate("available", "two") == "{}"
+        expected = ["/api/tags", "/api/chat"]
+        if change != "none":
+            expected.insert(1, "/api/show")
+        assert calls == expected
