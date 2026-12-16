@@ -294,25 +294,34 @@ async def probe_images(module, manifest: dict) -> dict:
 
 
 async def run(request: dict) -> dict:
-    if request["action"] == "probe":
+    action = request["action"]
+    if action not in {
+        "probe",
+        "inspect_image",
+        "reference",
+        "image_probe",
+        "test",
+        "validate",
+        "invoke",
+    }:
+        raise ValueError("Unknown sandbox action")
+    if action == "probe":
         return {"ready": True}
-    if request["action"] == "inspect_image":
+    if action == "inspect_image":
         return inspect_image(request["payload"]["path"])
-    if request["action"] == "reference":
+    if action == "reference":
         return symbolic_references(request["payload"]["expressions"])
     manifest = request["manifest"]
     module = load_module(request["directory"])
-    if request["action"] == "image_probe":
+    if action == "image_probe":
         return await probe_images(module, manifest)
-    if request["action"] == "test":
+    if action == "test":
         return run_tests(request["directory"])
     function = getattr(module, manifest["entrypoint"])
     if manifest["kind"] != "tool":
         agent = function(manifest["model"], "http://127.0.0.1:11434")
         return agent_spec(agent, manifest)
-    return await _run_validated_tool(
-        function, manifest, request, use_example=request["action"] == "validate"
-    )
+    return await _run_validated_tool(function, manifest, request, use_example=action == "validate")
 
 
 async def _run_validated_tool(

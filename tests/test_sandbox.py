@@ -364,3 +364,56 @@ def invoke(payload: dict) -> dict:
             "connected": True,
             "fork": False,
         }
+
+
+async def test_qa_workspace_and_network_are_isolated_from_normal_invocation(settings, tmp_path):
+    settings.filesystem_root.mkdir(exist_ok=True)
+    live_marker = settings.filesystem_root / "persistent-marker.txt"
+    live_marker.write_text("synthetic marker")
+    directory = tmp_path / "qa-tool"
+    directory.mkdir()
+    sandbox = Sandbox(settings)
+    manifest = tool_manifest().model_dump()
+
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        listener.listen()
+        port = listener.getsockname()[1]
+        (directory / "extension.py").write_text(
+            f'''import socket
+from pathlib import Path
+
+def invoke(payload: dict) -> dict:
+    """Report the deliberate visibility differences between test and invoke."""
+    if payload.get("make_marker"):
+        Path("qa-marker.txt").write_text("temporary")
+    try:
+        with socket.create_connection(("127.0.0.1", {port}), timeout=1):
+            reachable = True
+    except OSError:
+        reachable = False
+    return {{"live": Path("persistent-marker.txt").exists(), "network": reachable}}
+'''
+        )
+        (directory / "tests.py").write_text(
+            """import unittest
+import extension
+
+class IsolationContract(unittest.TestCase):
+    def test_qa_uses_disposable_storage_without_network(self):
+        self.assertEqual(
+            extension.invoke({"make_marker": True}),
+            {"live": False, "network": False},
+        )
+"""
+        )
+
+        assert await sandbox.execute(directory, manifest, "invoke", {}) == {
+            "live": True,
+            "network": True,
+        }
+        qa = await sandbox.execute(directory, manifest, "test", {})
+
+    assert qa["passed"] and qa["tests_run"] == 1, qa
+    assert live_marker.read_text() == "synthetic marker"
+    assert not (settings.filesystem_root / "qa-marker.txt").exists()

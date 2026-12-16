@@ -175,3 +175,24 @@ async def test_cancelled_memory_monitor_reaps_its_own_probe(monkeypatch):
 
     probe.kill.assert_called_once_with()
     assert attempts == 2
+
+
+async def test_unknown_sandbox_action_is_rejected_before_preparing_execution(settings, monkeypatch):
+    from unittest.mock import AsyncMock, Mock
+
+    from t_bot import sandbox_worker
+    from t_bot.sandbox import Sandbox
+
+    sandbox = Sandbox(settings)
+    prepare = AsyncMock()
+    monkeypatch.setattr(sandbox, "prepare_dependencies", prepare)
+    load = Mock()
+    monkeypatch.setattr(sandbox_worker, "load_module", load)
+
+    with pytest.raises(BotError, match="Невідома дія"):
+        await sandbox.execute(None, {}, "wrong_action", {})
+    with pytest.raises(ValueError, match="Unknown sandbox action"):
+        await sandbox_worker.run({"action": "wrong_action", "manifest": {}, "directory": "."})
+
+    prepare.assert_not_awaited()
+    load.assert_not_called()

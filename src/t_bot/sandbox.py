@@ -27,6 +27,7 @@ from t_bot.manifest import validate_dependency_list
 
 MAX_OUTPUT_BYTES = 128_000
 _QA_ACTIONS = {"test", "reference", "image_probe"}
+_SUPPORTED_ACTIONS = _QA_ACTIONS | {"probe", "inspect_image", "validate", "invoke"}
 
 
 async def _start_isolated_process(
@@ -511,6 +512,8 @@ class Sandbox:
         verified_source: bytes | None = None,
         validation_workspace: Path | None = None,
     ) -> dict:
+        if action not in _SUPPORTED_ACTIONS:
+            raise BotError("Невідома дія ізольованого процесу.")
         dependencies = await self.prepare_dependencies(manifest.get("dependencies", []))
         with tempfile.TemporaryDirectory(prefix="t-bot-isolated-") as temporary:
             isolated = await asyncio.to_thread(Path(temporary).resolve)
