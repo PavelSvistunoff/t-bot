@@ -22,6 +22,7 @@ from t_bot.current_time import current_datetime, format_datetime
 from t_bot.errors import BotError
 from t_bot.extensions import Extensions
 from t_bot.help_guide import render_help
+from t_bot.host_admin import HOST_COMMANDS, HostAdmin
 from t_bot.jobs import Jobs
 from t_bot.ollama import Ollama
 from t_bot.screenshot import ScreenCapture, ScreenImage
@@ -121,6 +122,7 @@ class TelegramAdapter:
         self.extensions = extensions
         self.jobs = jobs
         self.restart = restart
+        self.host = HostAdmin(settings, store)
         self.application = (
             Application.builder()
             .token(
@@ -133,8 +135,7 @@ class TelegramAdapter:
         )
         self.application.add_error_handler(self.on_error)
         self.sender: asyncio.Task | None = None
-        self._slow_command: asyncio.Task[None] | None = None
-        self._slow_update_id: int | None = None
+        self._command_lanes: dict[str, tuple[int, asyncio.Task[None]]] = {}
         self._accepting_slow_commands = True
         self.initialized = False
         self.sending = True
@@ -232,23 +233,32 @@ class TelegramAdapter:
         if addressee and addressee.casefold() != context.bot.username.casefold():
             return
         command = _shortcut_command(text) or _first_word(text).partition("@")[0].casefold()
-        if command not in _SLOW_COMMANDS or not self.settings.allows(user_id):
+        if command in HOST_COMMANDS and self.host.allowed(user_id, update.effective_chat.id):
+            await self._defer_command("host", update, context)
+        elif command in _SLOW_COMMANDS and self.settings.allows(user_id):
+            await self._defer_command("general", update, context)
+        else:
             await self.handle(update, context)
-            return
-        running = self._slow_command is not None and not self._slow_command.done()
-        if (running and self._slow_update_id == update.update_id) or self.store.has_update(
+
+    async def _defer_command(
+        self, lane: str, update: Update, context: ContextTypes.DEFAULT_TYPE
+    ) -> None:
+        previous = self._command_lanes.get(lane)
+        running = previous is not None and not previous[1].done()
+        if (running and previous and previous[0] == update.update_id) or self.store.has_update(
             update.update_id
         ):
             return
         if not self._accepting_slow_commands or running:
-            await self._notify_slow_command_busy(update.effective_chat.id, context.bot)
+            if chat := update.effective_chat:
+                await self._notify_slow_command_busy(chat.id, context.bot)
             return
-        self._slow_update_id = update.update_id
-        self._slow_command = self.application.create_task(
+        task = self.application.create_task(
             self._execute_slow_command(update, context),
             update=update,
-            name="telegram-slow-command",
+            name=f"telegram-{lane}-command",
         )
+        self._command_lanes[lane] = (update.update_id, task)
 
     async def _execute_slow_command(
         self, update: Update, context: ContextTypes.DEFAULT_TYPE
@@ -283,9 +293,11 @@ class TelegramAdapter:
 
     async def _stop_slow_command(self) -> None:
         self._accepting_slow_commands = False
-        if task := self._slow_command:
+        tasks = [task for _, task in self._command_lanes.values()]
+        self._command_lanes.clear()
+        for task in tasks:
             task.cancel()
-            await asyncio.gather(task, return_exceptions=True)
+        await asyncio.gather(*tasks, return_exceptions=True)
 
     async def handle(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         if not update.effective_user or not update.effective_chat or not update.effective_message:
@@ -342,6 +354,13 @@ class TelegramAdapter:
         parts = text.split()
         command = parts[0].split("@")[0].lower()
         args = parts[1:]
+        if command in HOST_COMMANDS:
+            return await self.host.dispatch(command, args, user_id, chat_id)
+        return await self._standard_command(command, args, user_id, chat_id)
+
+    async def _standard_command(
+        self, command: str, args: list[str], user_id: int, chat_id: int
+    ) -> str:
         match command:
             case "/start" | "/help":
                 await self.store.retry_write(lambda: self.store.audit(user_id, "help.read", ""))

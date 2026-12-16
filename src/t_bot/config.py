@@ -2,11 +2,11 @@ import json
 import re
 import sys
 from pathlib import Path
-from typing import Annotated
+from typing import Annotated, Literal
 from urllib.parse import urlparse
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from pydantic import Field, PrivateAttr, SecretStr, field_validator, model_validator
+from pydantic import BaseModel, Field, PrivateAttr, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
 from t_bot.errors import BotError
@@ -14,11 +14,28 @@ from t_bot.errors import BotError
 PositiveInt = Annotated[int, Field(gt=0)]
 
 
+class HostService(BaseModel):
+    name: Annotated[str, Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9_.@-]{0,119}$")]
+    scope: Literal["user", "system"] = "user"
+    log_file: Path | None = None
+    restart: bool = False
+
+    @field_validator("log_file")
+    @classmethod
+    def validate_log_file(cls, path: Path | None) -> Path | None:
+        if path is not None and (not path.is_absolute() or ".." in path.parts):
+            raise ValueError("Host service log_file must be an absolute path")
+        return path
+
+
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(env_file=".env", extra="ignore")
 
     telegram_bot_token: SecretStr = SecretStr("")
     allowed_user_ids: Annotated[set[int], NoDecode] = Field(default_factory=set)
+    host_services: Annotated[dict[str, HostService], Field(max_length=12)] = Field(
+        default_factory=dict
+    )
     ollama_base_url: str = "http://127.0.0.1:11434"
     default_model: str = "gemma4:12b"
     bot_timezone: str = "Europe/Kyiv"
@@ -64,6 +81,13 @@ class Settings(BaseSettings):
     restart_cooldown_seconds: PositiveInt = 60
 
     _configured_storage_paths: tuple[Path, ...] = PrivateAttr(default=())
+
+    @field_validator("host_services")
+    @classmethod
+    def validate_host_service_aliases(cls, value: dict[str, HostService]) -> dict[str, HostService]:
+        if any(not re.fullmatch(r"[a-z][a-z0-9_-]{0,31}", alias) for alias in value):
+            raise ValueError("HOST_SERVICES aliases must be lowercase identifiers")
+        return value
 
     @field_validator("ollama_base_url")
     @classmethod

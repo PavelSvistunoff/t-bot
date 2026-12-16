@@ -31,7 +31,7 @@ _SUPPORTED_ACTIONS = _QA_ACTIONS | {"probe", "inspect_image", "validate", "invok
 
 
 async def _start_isolated_process(
-    command: list[str], cwd: Path | None
+    command: list[str], cwd: Path | None, env: dict[str, str] | None = None
 ) -> asyncio.subprocess.Process:
     try:
         return await asyncio.create_subprocess_exec(
@@ -41,7 +41,9 @@ async def _start_isolated_process(
             stderr=asyncio.subprocess.PIPE,
             cwd=cwd,
             start_new_session=True,
-            env={
+            env=env
+            if env is not None
+            else {
                 "PATH": "/usr/bin:/bin",
                 "HOME": str(cwd or "/tmp"),
                 "PYTHONDONTWRITEBYTECODE": "1",
@@ -166,9 +168,10 @@ async def bounded_process(
     timeout_seconds: int,
     cwd: Path | None = None,
     memory_mb: int = 512,
+    env: dict[str, str] | None = None,
 ) -> bytes:
     """Run one isolated process with bounded time, output and memory."""
-    process = await _start_isolated_process(command, cwd)
+    process = await _start_isolated_process(command, cwd, env)
     output_exceeded = asyncio.Event()
     monitor = asyncio.create_task(_monitor_process_memory(process, memory_mb))
     communication = asyncio.create_task(
