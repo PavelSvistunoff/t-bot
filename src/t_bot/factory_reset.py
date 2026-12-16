@@ -40,15 +40,10 @@ PRESERVED = {
 LOCK_NAMES = {"supervisor.lock", "worker.lock"}
 
 
-def reset_targets(project: Path, settings: Settings) -> list[Path]:
-    """Preflight all configured paths; reject external, symlinked and protected targets."""
-    configured = [
-        settings.data_dir,
-        settings.extensions_dir,
-        settings.filesystem_root,
-        settings.sqlite_database_dir,
-    ]
-    for original, current in zip(settings._configured_storage_paths, configured, strict=False):
+def _check_configured_paths(
+    project: Path, original_paths: tuple[Path, ...], configured: list[Path | None]
+) -> None:
+    for original, current in zip(original_paths, configured, strict=False):
         try:
             if current is None or original.resolve() != current.resolve():
                 continue
@@ -59,9 +54,11 @@ def reset_targets(project: Path, settings: Settings) -> list[Path]:
                     raise BotError(f"Каталог очищення не може бути symlink: {ancestor}")
         except (OSError, RuntimeError) as exc:
             raise BotError("Не вдалося перевірити шлях для заводського скидання.") from exc
-    targets = [project / name for name in ("data", "workspace", "backups")]
+
+
+def _cache_reset_targets(project: Path, runtimes: tuple[Path, ...]) -> list[Path]:
+    targets: list[Path] = []
     cache = project / ".cache"
-    runtimes = [Path(value).resolve() for value in (sys.prefix, sys.base_prefix)]
     if any(runtime.is_relative_to(cache) for runtime in runtimes) and cache.is_dir():
         # uv may install the base interpreter here: it is required by the preserved .venv.
         targets.extend(
@@ -71,27 +68,43 @@ def reset_targets(project: Path, settings: Settings) -> list[Path]:
         )
     else:
         targets.append(cache)
+    return targets
+
+
+def _check_reset_target(project: Path, target: Path, runtimes: tuple[Path, ...]) -> None:
+    if target == project or not target.is_relative_to(project):
+        raise BotError(f"Відмова очищати каталог поза проєктом або його корінь: {target}")
+    if any(runtime.is_relative_to(target) for runtime in runtimes):
+        raise BotError(f"Каталог містить активний Python-інтерпретатор: {target}")
+    if any((project / name).is_relative_to(target) for name in PRESERVED):
+        raise BotError(f"Каталог містить код або конфігурацію проєкту: {target}")
+    if any(
+        part in PRESERVED or part.casefold().startswith(".env")
+        for part in target.relative_to(project).parts
+    ):
+        raise BotError(f"Захищений шлях: {target}")
+    current = project
+    for part in target.relative_to(project).parts:
+        current /= part
+        if current.is_symlink():
+            raise BotError(f"Каталог очищення не може бути symlink: {current}")
+
+
+def reset_targets(project: Path, settings: Settings) -> list[Path]:
+    """Preflight all configured paths; reject external, symlinked and protected targets."""
+    configured = [
+        settings.data_dir,
+        settings.extensions_dir,
+        settings.filesystem_root,
+        settings.sqlite_database_dir,
+    ]
+    _check_configured_paths(project, settings._configured_storage_paths, configured)
+    runtimes = tuple(Path(value).resolve() for value in (sys.prefix, sys.base_prefix))
+    targets = [project / name for name in ("data", "workspace", "backups")]
+    targets.extend(_cache_reset_targets(project, runtimes))
     targets.extend(path for path in configured if path is not None)
     for target in targets:
-        if target == project or not target.is_relative_to(project):
-            raise BotError(f"Відмова очищати каталог поза проєктом або його корінь: {target}")
-        if any(
-            Path(runtime).resolve().is_relative_to(target)
-            for runtime in (sys.prefix, sys.base_prefix)
-        ):
-            raise BotError(f"Каталог містить активний Python-інтерпретатор: {target}")
-        if any((project / name).is_relative_to(target) for name in PRESERVED):
-            raise BotError(f"Каталог містить код або конфігурацію проєкту: {target}")
-        if any(
-            part in PRESERVED or part.casefold().startswith(".env")
-            for part in target.relative_to(project).parts
-        ):
-            raise BotError(f"Захищений шлях: {target}")
-        current = project
-        for part in target.relative_to(project).parts:
-            current /= part
-            if current.is_symlink():
-                raise BotError(f"Каталог очищення не може бути symlink: {current}")
+        _check_reset_target(project, target, runtimes)
     unique = sorted(set(targets), key=lambda path: (len(path.parts), str(path)))
     return [path for path in unique if not any(path.is_relative_to(p) for p in unique if p != path)]
 

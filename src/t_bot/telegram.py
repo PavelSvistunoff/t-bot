@@ -268,22 +268,28 @@ class TelegramAdapter:
                 return "\n".join(await self.ollama.models()) or "Моделей немає."
             case "/model":
                 return await self._model_command(args, user_id)
-            case "/agents" | "/tools" | "/extensions":
-                return self._list_extensions(command)
-            case "/source":
-                return self._read_extension_source(args)
-            case "/extension":
-                return await self._manage_extension(args, user_id)
-            case "/cancel":
-                if len(args) != 1:
-                    raise BotError("/cancel TASK_ID")
-                return self.jobs.cancel(int(args[0]), user_id, chat_id)
-            case "/new":
-                return self._start_new_session(user_id, chat_id)
-            case "/restart":
-                return self.restart.request(user_id, chat_id, "Telegram /restart")
+            case "/agents" | "/tools" | "/extensions" | "/source" | "/extension":
+                return await self._extension_command(command, args, user_id)
+            case "/cancel" | "/new" | "/restart":
+                return self._control_command(command, args, user_id, chat_id)
             case _:
                 return "Невідома команда. /help"
+
+    async def _extension_command(self, command: str, args: list[str], user_id: int) -> str:
+        if command == "/source":
+            return self._read_extension_source(args)
+        if command == "/extension":
+            return await self._manage_extension(args, user_id)
+        return self._list_extensions(command)
+
+    def _control_command(self, command: str, args: list[str], user_id: int, chat_id: int) -> str:
+        if command == "/cancel":
+            if len(args) != 1:
+                raise BotError("/cancel TASK_ID")
+            return self.jobs.cancel(int(args[0]), user_id, chat_id)
+        if command == "/new":
+            return self._start_new_session(user_id, chat_id)
+        return self.restart.request(user_id, chat_id, "Telegram /restart")
 
     async def _list_build_reports(self, user_id: int) -> str:
         reports = await asyncio.to_thread(self.extensions.team.reports, user_id)

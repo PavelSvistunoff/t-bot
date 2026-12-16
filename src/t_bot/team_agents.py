@@ -110,6 +110,65 @@ class StructuredOllama(BaseLlm):
         yield LlmResponse(content=types.Content(role="model", parts=[types.Part(text=result)]))
 
 
+def _format_qa_tests(lines: list[str], answer: str) -> str:
+    source = "\n".join(lines) + "\n"
+    tree = ast.parse(source, filename="tests.py")
+    placeholders = {"import_extension", "your_module", "your_extension", "pytest"}
+    for node in ast.walk(tree):
+        modules = (
+            [node.module or ""]
+            if isinstance(node, ast.ImportFrom)
+            else [name.name for name in node.names]
+            if isinstance(node, ast.Import)
+            else []
+        )
+        if any(module.split(".")[0] in placeholders for module in modules):
+            raise RoleOutputError(
+                "QA: неправильний імпорт тестованого модуля. Використайте лише "
+                "import extension і entrypoint з маніфесту, unittest та unittest.mock. "
+                "Модулів import_extension/your_module/pytest тут немає.",
+                answer,
+            )
+    return source
+
+
+def _parse_role_answer(role: str, answer: str, schema: dict) -> dict:
+    try:
+        data = json.loads(answer)
+        contract = (
+            schema
+            if role != "Developer"
+            else {
+                "type": "object",
+                "properties": {
+                    "source": {"type": "string"},
+                    "manifest": {"type": "object"},
+                },
+                "required": ["source", "manifest"],
+            }
+        )
+        jsonschema.validate(data, contract)
+        if role == "QA" and "tests" in data:
+            data["tests"] = _format_qa_tests(data["tests"], answer)
+        if role == "Developer":
+            ast.parse(data["source"], filename="extension.py")
+        return data
+    except SyntaxError as exc:
+        raise RoleOutputError(
+            f"{role}: невалідний Python у {exc.filename}, рядок {exc.lineno}: {exc.msg}. "
+            "Поверніть raw Python із правильними відступами й переносами, без Markdown.",
+            answer,
+        ) from exc
+    except (ValueError, jsonschema.ValidationError) as exc:
+        detail = str(getattr(exc, "message", exc))[:500]
+        raise RoleOutputError(
+            f"{role}: некоректний JSON-контракт: {detail}. "
+            "Return concise valid JSON, raw Python without Markdown; "
+            "keep tests to 2-8 happy/failure cases.",
+            answer,
+        ) from exc
+
+
 class RoleAgents:
     def __init__(self, ollama: Ollama):
         self.ollama = ollama
@@ -143,54 +202,4 @@ class RoleAgents:
                 answer = "".join(
                     p.text for p in event.content.parts or [] if p.text and not p.thought
                 )
-        try:
-            data = json.loads(answer)
-            contract = (
-                schema
-                if role != "Developer"
-                else {
-                    "type": "object",
-                    "properties": {
-                        "source": {"type": "string"},
-                        "manifest": {"type": "object"},
-                    },
-                    "required": ["source", "manifest"],
-                }
-            )
-            jsonschema.validate(data, contract)
-            if role == "QA" and "tests" in data:
-                data["tests"] = "\n".join(data["tests"]) + "\n"
-                tree = ast.parse(data["tests"], filename="tests.py")
-                placeholders = {"import_extension", "your_module", "your_extension", "pytest"}
-                for node in ast.walk(tree):
-                    modules = (
-                        [node.module or ""]
-                        if isinstance(node, ast.ImportFrom)
-                        else [name.name for name in node.names]
-                        if isinstance(node, ast.Import)
-                        else []
-                    )
-                    if any(module.split(".")[0] in placeholders for module in modules):
-                        raise RoleOutputError(
-                            "QA: неправильний імпорт тестованого модуля. Використайте лише "
-                            "import extension і entrypoint з маніфесту, unittest та unittest.mock. "
-                            "Модулів import_extension/your_module/pytest тут немає.",
-                            answer,
-                        )
-            if role == "Developer":
-                ast.parse(data["source"], filename="extension.py")
-            return data
-        except SyntaxError as exc:
-            raise RoleOutputError(
-                f"{role}: невалідний Python у {exc.filename}, рядок {exc.lineno}: {exc.msg}. "
-                "Поверніть raw Python із правильними відступами й переносами, без Markdown.",
-                answer,
-            ) from exc
-        except (ValueError, jsonschema.ValidationError) as exc:
-            detail = str(getattr(exc, "message", exc))[:500]
-            raise RoleOutputError(
-                f"{role}: некоректний JSON-контракт: {detail}. "
-                "Return concise valid JSON, raw Python without Markdown; "
-                "keep tests to 2-8 happy/failure cases.",
-                answer,
-            ) from exc
+        return _parse_role_answer(role, answer, schema)

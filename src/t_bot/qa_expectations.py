@@ -31,48 +31,55 @@ OPERATORS = {
 }
 
 
+def _reference_binary(node: ast.BinOp) -> int | float:
+    left, right = _evaluate_reference_node(node.left), _evaluate_reference_node(node.right)
+    if isinstance(node.op, ast.Pow) and (
+        abs(right) > 1000
+        or (isinstance(left, int) and right > 0 and left.bit_length() * right > 4096)
+    ):
+        raise ValueError("Power exceeds oracle budget")
+    return OPERATORS[type(node.op)](left, right)
+
+
+def _reference_call(node: ast.Call) -> int | float:
+    name = node.func.id if isinstance(node.func, ast.Name) else ""
+    if name not in FUNCTIONS:
+        raise ValueError("Unsupported function")
+    return FUNCTIONS[name](*(_evaluate_reference_node(arg) for arg in node.args))
+
+
+def _reference_node_value(node: ast.expr):
+    if isinstance(node, ast.Constant) and type(node.value) in {int, float}:
+        return node.value
+    if isinstance(node, ast.Name) and node.id in {"pi", "e"}:
+        return getattr(math, node.id)
+    if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.UAdd | ast.USub):
+        return _evaluate_reference_node(node.operand) * (-1 if isinstance(node.op, ast.USub) else 1)
+    if isinstance(node, ast.BinOp) and type(node.op) in OPERATORS:
+        return _reference_binary(node)
+    if isinstance(node, ast.Call) and not node.keywords and len(node.args) <= 2:
+        return _reference_call(node)
+    raise ValueError("Unsupported expression")
+
+
+def _evaluate_reference_node(node: ast.expr) -> int | float:
+    value = _reference_node_value(node)
+    if isinstance(value, bool) or not isinstance(value, int | float) or not math.isfinite(value):
+        raise ValueError("Not a finite real number")
+    if isinstance(value, int) and value.bit_length() > 4096:
+        raise ValueError("Integer exceeds oracle budget")
+    return value
+
+
 def reference_math(expression: str) -> int | float | None:
     """Evaluate a small, bounded math AST, without eval, imports, attributes or Python code."""
-
-    def evaluate(node):
-        if isinstance(node, ast.Constant) and type(node.value) in {int, float}:
-            value = node.value
-        elif isinstance(node, ast.Name) and node.id in {"pi", "e"}:
-            value = getattr(math, node.id)
-        elif isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.UAdd | ast.USub):
-            value = evaluate(node.operand) * (-1 if isinstance(node.op, ast.USub) else 1)
-        elif isinstance(node, ast.BinOp) and type(node.op) in OPERATORS:
-            left, right = evaluate(node.left), evaluate(node.right)
-            if isinstance(node.op, ast.Pow):
-                if abs(right) > 1000 or (
-                    isinstance(left, int) and right > 0 and left.bit_length() * right > 4096
-                ):
-                    raise ValueError("Power exceeds oracle budget")
-            value = OPERATORS[type(node.op)](left, right)
-        elif isinstance(node, ast.Call) and not node.keywords and len(node.args) <= 2:
-            name = node.func.id if isinstance(node.func, ast.Name) else ""
-            if name not in FUNCTIONS:
-                raise ValueError("Unsupported function")
-            value = FUNCTIONS[name](*(evaluate(arg) for arg in node.args))
-        else:
-            raise ValueError("Unsupported expression")
-        if (
-            isinstance(value, bool)
-            or not isinstance(value, int | float)
-            or not math.isfinite(value)
-        ):
-            raise ValueError("Not a finite real number")
-        if isinstance(value, int) and value.bit_length() > 4096:
-            raise ValueError("Integer exceeds oracle budget")
-        return value
-
     try:
         if not expression or len(expression) > 512:
             return None
         tree = ast.parse(expression, mode="eval")
         if sum(1 for _ in ast.walk(tree)) > 128:
             return None
-        return evaluate(tree.body)
+        return _evaluate_reference_node(tree.body)
     except (ValueError, SyntaxError, TypeError, ArithmeticError, RecursionError):
         return None
 

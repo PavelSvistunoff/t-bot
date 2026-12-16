@@ -177,61 +177,62 @@ class WebpageReader:
                         "Accept-Encoding": "identity",
                     },
                 ) as client:
-                    current = url
-                    for redirects in range(6):
-                        async with client.stream("GET", current) as response:
-                            if response.is_redirect:
-                                if redirects == 5 or "location" not in response.headers:
-                                    raise BotError(
-                                        "Сторінка має забагато або некоректні перенаправлення."
-                                    )
-                                location = response.headers["location"]
-                                if not location.strip() or len(location) > 4096:
-                                    raise BotError("Сторінка має некоректне перенаправлення.")
-                                current = validate_url(str(response.url.join(location)))
-                                continue
-                            response.raise_for_status()
-                            if (
-                                response.headers.get("content-encoding", "identity").strip().lower()
-                                != "identity"
-                            ):
-                                raise BotError("Стиснуті відповіді вебсторінок не підтримуються.")
-                            content_type = (
-                                response.headers.get("content-type", "text/html")
-                                .split(";", 1)[0]
-                                .strip()
-                                .lower()
-                            )
-                            if content_type not in {
-                                "text/html",
-                                "application/xhtml+xml",
-                                "text/plain",
-                            }:
-                                raise BotError(
-                                    "Підтримуються лише HTML і звичайний текст; "
-                                    "PDF та інші файли не читаються."
-                                )
-                            body = bytearray()
-                            async for chunk in response.aiter_bytes():
-                                if len(body) + len(chunk) > self.max_bytes:
-                                    raise BotError("Вебсторінка перевищує WEBPAGE_MAX_BYTES.")
-                                body.extend(chunk)
-                            result = await asyncio.to_thread(
-                                extract_text,
-                                bytes(body),
-                                content_type,
-                                response.encoding or "utf-8",
-                                self.max_chars,
-                            )
-                            return {
-                                "url": str(response.url),
-                                "content_type": content_type,
-                                **result,
-                            }
+                    return await self._read_with_redirects(client, url)
         except (TimeoutError, httpx.TimeoutException) as exc:
             raise BotError("Перевищено час очікування вебсторінки.") from exc
         except httpx.HTTPStatusError as exc:
             raise BotError(f"Сайт повернув HTTP {exc.response.status_code}.") from exc
         except (httpx.HTTPError, httpx.InvalidURL, UnicodeError) as exc:
             raise BotError("Не вдалося завантажити вебсторінку: помилка мережі або TLS.") from exc
+
+    async def _read_with_redirects(self, client: httpx.AsyncClient, url: str) -> dict:
+        current = url
+        for redirects in range(6):
+            async with client.stream("GET", current) as response:
+                if response.is_redirect:
+                    current = self._redirect_url(response, redirects)
+                    continue
+                return await self._read_page_response(response)
         raise BotError("Не вдалося прочитати вебсторінку.")
+
+    @staticmethod
+    def _redirect_url(response: httpx.Response, redirects: int) -> str:
+        if redirects == 5 or "location" not in response.headers:
+            raise BotError("Сторінка має забагато або некоректні перенаправлення.")
+        location = response.headers["location"]
+        if not location.strip() or len(location) > 4096:
+            raise BotError("Сторінка має некоректне перенаправлення.")
+        return validate_url(str(response.url.join(location)))
+
+    async def _read_page_response(self, response: httpx.Response) -> dict:
+        response.raise_for_status()
+        if response.headers.get("content-encoding", "identity").strip().lower() != "identity":
+            raise BotError("Стиснуті відповіді вебсторінок не підтримуються.")
+        content_type = (
+            response.headers.get("content-type", "text/html").split(";", 1)[0].strip().lower()
+        )
+        if content_type not in {
+            "text/html",
+            "application/xhtml+xml",
+            "text/plain",
+        }:
+            raise BotError(
+                "Підтримуються лише HTML і звичайний текст; PDF та інші файли не читаються."
+            )
+        body = bytearray()
+        async for chunk in response.aiter_bytes():
+            if len(body) + len(chunk) > self.max_bytes:
+                raise BotError("Вебсторінка перевищує WEBPAGE_MAX_BYTES.")
+            body.extend(chunk)
+        result = await asyncio.to_thread(
+            extract_text,
+            bytes(body),
+            content_type,
+            response.encoding or "utf-8",
+            self.max_chars,
+        )
+        return {
+            "url": str(response.url),
+            "content_type": content_type,
+            **result,
+        }

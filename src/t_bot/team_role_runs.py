@@ -1,4 +1,5 @@
 import asyncio
+import copy
 from collections.abc import Awaitable, Callable
 
 from t_bot.config import Settings
@@ -58,11 +59,36 @@ class RunJournal:
         progress = {"milestone": level, "stage": stage}
         await self.record("Milestone", progress, report_fields={"progress": progress})
 
+    @property
+    def role_calls(self) -> int:
+        return self._report["calls"]
+
+    def emit_rework(self, round_number: int, target_label: str) -> None:
+        self.reporter.emit(
+            DevelopmentEvent(
+                "rework",
+                "rework",
+                self.build_id,
+                detail=f"Передано {target_label}. Раунд {round_number}.",
+            )
+        )
+
+    async def record_rework(
+        self, target: str, feedback: dict, round_number: int, *, label: str
+    ) -> None:
+        await self.record("Rework", {"target": target, "round": round_number, "feedback": feedback})
+        self.emit_rework(round_number, label)
+
     async def reserve_role_call(self, role: str, max_calls: int) -> None:
         if self._report["calls"] >= max_calls:
             raise BotError("Вичерпано бюджет викликів команди.")
         self._report["calls"] += 1
         self._report["stage"] = role
+        await self._save(self._report)
+
+    async def record_specification(self, specification: dict) -> None:
+        self._report["final_spec"] = specification
+        self._report.setdefault("spec_revisions", []).append(copy.deepcopy(specification))
         await self._save(self._report)
 
     async def checkpoint(self, **fields: object) -> None:

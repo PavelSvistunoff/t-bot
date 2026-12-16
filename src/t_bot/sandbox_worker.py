@@ -1,10 +1,12 @@
 """Runs only in the restricted subprocess; the parent never imports extension code."""
 
+import ast
 import asyncio
 import contextlib
 import importlib.util
 import inspect
 import json
+import math
 import mimetypes
 import os
 import resource
@@ -114,81 +116,101 @@ def run_tests(directory: str) -> dict:
     }
 
 
-def symbolic_references(expressions: list[str]) -> dict:
-    """Evaluate only a bounded math AST with exact SymPy constants, never sympify/eval strings."""
-    import ast
-    import math
+class _SymbolicEvaluator:
+    """Evaluate only the approved arithmetic nodes within the existing budgets."""
 
-    import sympy
+    def __init__(self, sympy):
+        self.sympy = sympy
+        self.functions = {
+            name: getattr(sympy, name) for name in ("sin", "cos", "tan", "log", "sqrt", "exp")
+        }
+        self.functions["abs"] = sympy.Abs
 
-    functions = {name: getattr(sympy, name) for name in ("sin", "cos", "tan", "log", "sqrt", "exp")}
-    functions["abs"] = sympy.Abs
+    def _constant(self, value):
+        if not isinstance(value, int | float) or isinstance(value, bool):
+            raise ValueError("Unsupported expression")
+        if not math.isfinite(value) or abs(value) > 10**100:
+            raise ValueError("Constant exceeds budget")
+        return self.sympy.Integer(value) if type(value) is int else self.sympy.Float(str(value))
 
-    def evaluate(node):
+    @staticmethod
+    def _power(left, right):
+        if right.is_real is not True or abs(float(right)) > 1000:
+            raise ValueError("Exponent exceeds budget")
         if (
-            isinstance(node, ast.Constant)
-            and isinstance(node.value, int | float)
-            and not isinstance(node.value, bool)
+            left.is_Integer
+            and right.is_positive
+            and int(abs(left)).bit_length() * float(right) > 4096
         ):
-            if not math.isfinite(node.value) or abs(node.value) > 10**100:
-                raise ValueError("Constant exceeds budget")
-            return (
-                sympy.Integer(node.value)
-                if type(node.value) is int
-                else sympy.Float(str(node.value))
-            )
-        if isinstance(node, ast.Name) and node.id in {"pi", "e"}:
-            return sympy.pi if node.id == "pi" else sympy.E
-        if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.UAdd | ast.USub):
-            return evaluate(node.operand) * (-1 if isinstance(node.op, ast.USub) else 1)
-        if isinstance(node, ast.BinOp):
-            left, right = evaluate(node.left), evaluate(node.right)
-            if isinstance(node.op, ast.Add):
+            raise ValueError("Power exceeds budget")
+        return left**right
+
+    def _binary(self, node: ast.BinOp):
+        left, right = self.evaluate(node.left), self.evaluate(node.right)
+        match node.op:
+            case ast.Add():
                 return left + right
-            if isinstance(node.op, ast.Sub):
+            case ast.Sub():
                 return left - right
-            if isinstance(node.op, ast.Mult):
+            case ast.Mult():
                 return left * right
-            if isinstance(node.op, ast.Div):
+            case ast.Div():
                 return left / right
-            if isinstance(node.op, ast.Pow):
-                if right.is_real is not True or abs(float(right)) > 1000:
-                    raise ValueError("Exponent exceeds budget")
-                if (
-                    left.is_Integer
-                    and right.is_positive
-                    and int(abs(left)).bit_length() * float(right) > 4096
-                ):
-                    raise ValueError("Power exceeds budget")
-                return left**right
-        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
-            if node.func.id in functions and not node.keywords and 1 <= len(node.args) <= 2:
-                arguments = [evaluate(arg) for arg in node.args]
-                if any(arg.is_real is not True or abs(float(arg)) > 1000 for arg in arguments):
-                    raise ValueError("Function argument exceeds budget")
-                return functions[node.func.id](*arguments)
+            case ast.Pow():
+                return self._power(left, right)
         raise ValueError("Unsupported expression")
 
+    def _call(self, node: ast.Call):
+        if not isinstance(node.func, ast.Name):
+            raise ValueError("Unsupported expression")
+        function = self.functions.get(node.func.id)
+        if function is None or node.keywords or not 1 <= len(node.args) <= 2:
+            raise ValueError("Unsupported expression")
+        arguments = [self.evaluate(arg) for arg in node.args]
+        if any(arg.is_real is not True or abs(float(arg)) > 1000 for arg in arguments):
+            raise ValueError("Function argument exceeds budget")
+        return function(*arguments)
+
+    def evaluate(self, node: ast.expr):
+        if isinstance(node, ast.Constant):
+            return self._constant(node.value)
+        if isinstance(node, ast.Name) and node.id in {"pi", "e"}:
+            return self.sympy.pi if node.id == "pi" else self.sympy.E
+        if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.UAdd | ast.USub):
+            return self.evaluate(node.operand) * (-1 if isinstance(node.op, ast.USub) else 1)
+        if isinstance(node, ast.BinOp):
+            return self._binary(node)
+        if isinstance(node, ast.Call):
+            return self._call(node)
+        raise ValueError("Unsupported expression")
+
+
+def _symbolic_result(expression: str, evaluator: _SymbolicEvaluator) -> dict:
+    if not isinstance(expression, str) or not 1 <= len(expression) <= 512:
+        raise ValueError("Expression exceeds budget")
+    tree = ast.parse(expression, mode="eval")
+    if sum(1 for _ in ast.walk(tree)) > 128:
+        raise ValueError("Expression exceeds budget")
+    result = evaluator.evaluate(tree.body)
+    if result.is_real is not True or result.is_finite is not True:
+        return {"status": "domain_error"}
+    value = int(result) if result.is_Integer else float(result.evalf(17))
+    return (
+        {"status": "number", "value": value} if math.isfinite(value) else {"status": "domain_error"}
+    )
+
+
+def symbolic_references(expressions: list[str]) -> dict:
+    """Evaluate only a bounded math AST with exact SymPy constants, never sympify/eval strings."""
+    import sympy
+
+    evaluator = _SymbolicEvaluator(sympy)
     if not isinstance(expressions, list) or len(expressions) > 128:
         raise ValueError("At most 128 reference expressions")
     results: dict[str, dict] = {}
     for expression in expressions:
         try:
-            if not isinstance(expression, str) or not 1 <= len(expression) <= 512:
-                raise ValueError("Expression exceeds budget")
-            tree = ast.parse(expression, mode="eval")
-            if sum(1 for _ in ast.walk(tree)) > 128:
-                raise ValueError("Expression exceeds budget")
-            result = evaluate(tree.body)
-            if result.is_real is not True or result.is_finite is not True:
-                results[expression] = {"status": "domain_error"}
-                continue
-            value = int(result) if result.is_Integer else float(result.evalf(17))
-            results[expression] = (
-                {"status": "number", "value": value}
-                if math.isfinite(value)
-                else {"status": "domain_error"}
-            )
+            results[expression] = _symbolic_result(expression, evaluator)
         except (SyntaxError, ValueError, TypeError, ArithmeticError, RecursionError):
             results[expression] = {"status": "unknown"}
     return {"semantics": "sympy", "values": results}
@@ -288,13 +310,21 @@ async def run(request: dict) -> dict:
     if manifest["kind"] != "tool":
         agent = function(manifest["model"], "http://127.0.0.1:11434")
         return agent_spec(agent, manifest)
+    return await _run_validated_tool(
+        function, manifest, request, use_example=request["action"] == "validate"
+    )
+
+
+async def _run_validated_tool(
+    function, manifest: dict, request: dict, *, use_example: bool
+) -> dict:
     signature = inspect.signature(function)
     parameters = list(signature.parameters.values())
     if len(parameters) != 1 or parameters[0].annotation is inspect.Parameter.empty:
         raise ValueError("Tool must have one annotated dict argument")
     if signature.return_annotation is inspect.Signature.empty or not inspect.getdoc(function):
         raise ValueError("Tool needs return annotation and docstring")
-    payload = manifest["example"] if request["action"] == "validate" else request["payload"]
+    payload = manifest["example"] if use_example else request["payload"]
     jsonschema.validate(payload, manifest["input_schema"])
     result = function(payload)
     if inspect.isawaitable(result):
