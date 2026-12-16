@@ -24,6 +24,7 @@ from google.genai import types
 
 from t_bot.basic_tools import BasicTools
 from t_bot.config import Settings
+from t_bot.continuation import ContinuationTool
 from t_bot.control import RestartControl
 from t_bot.development_progress import DevelopmentEvent, progress_text
 from t_bot.errors import BotError
@@ -37,6 +38,16 @@ from t_bot.tool_names import BASIC_TOOL_DESCRIPTIONS
 
 logger = logging.getLogger(__name__)
 APP_NAME = "t_bot"
+READ_ONLY_TOOLS = {
+    "get_help",
+    "get_current_datetime",
+    "list_resources",
+    "list_files",
+    "read_file",
+    "list_databases",
+    "database_schema",
+    "table_schema",
+}
 ROOT_AGENT_INSTRUCTION = (
     "Ти асистент Telegram-бота. Відповідай українською, "
     "якщо користувач не просить інше. "
@@ -45,7 +56,10 @@ ROOT_AGENT_INSTRUCTION = (
     "ADK-агентів і субагентів через create_extension та керувати ними. "
     "Перед вибором моделі перевір list_resources. Для нового розширення поясни "
     "результат перевірки, ID, можливості й приклад використання. Розширення "
-    "та зміни моделей стають доступними з наступного повідомлення. "
+    "та зміни моделей зазвичай стають доступними з наступного повідомлення. "
+    "Якщо завдання потребує нової можливості й користувач просить виконати саму дію, "
+    "передай continue_task=true до create_extension. Не встановлюй цей параметр, "
+    "якщо користувач просить лише створити можливість або відкласти запуск. "
     "Делегуй спеціалізованим агентам через доступні інструменти агентів. "
     "Не виконуй перезапуск без прохання користувача. Не передавай секрети у код. "
     "Для встановлення Python-бібліотек розширень використовуй install_dependencies; "
@@ -93,6 +107,8 @@ class Invocation:
     job_id: int
     calls: int = 0
     deadline: asyncio.Timeout | None = None
+    build_calls: int = 0
+    prior_action: bool = False
 
 
 current_invocation: ContextVar[Invocation] = ContextVar("current_invocation")
@@ -104,7 +120,7 @@ def literal_instruction(context: ReadonlyContext, *, text: str) -> str:
 
 
 class ExtensionTool(BaseTool):
-    def __init__(self, extensions: Extensions, record: ExtensionRecord):
+    def __init__(self, extensions: Extensions, record: ExtensionRecord, *, offline: bool = False):
         super().__init__(
             name=record.manifest.id,
             description=record.manifest.description + " File paths are relative to FILESYSTEM_ROOT "
@@ -113,6 +129,7 @@ class ExtensionTool(BaseTool):
         )
         self.extensions = extensions
         self.record = record
+        self.offline = offline
 
     def _get_declaration(self) -> types.FunctionDeclaration:
         return types.FunctionDeclaration(
@@ -124,7 +141,9 @@ class ExtensionTool(BaseTool):
     async def run_async(self, *, args: dict, tool_context: ToolContext) -> dict:
         invocation = current_invocation.get()
         try:
-            return await self.extensions.invoke(self.record, args, invocation.user_id)
+            return await self.extensions.invoke(
+                self.record, args, invocation.user_id, offline=self.offline
+            )
         except BotError as exc:
             return {"error": str(exc)}
 
@@ -224,6 +243,10 @@ class AgentRuntime:
         tool_context: ToolContext,
     ) -> dict | None:
         invocation = self.authorize_tool()
+        if tool.name == "create_extension":
+            invocation.build_calls += 1
+        elif tool.name not in READ_ONLY_TOOLS:
+            invocation.prior_action = True
         self.store.audit(invocation.user_id, "tool", f"{tool_context.agent_name}:{tool.name}")
         logger.info(
             "tool.started",
@@ -299,6 +322,7 @@ class AgentRuntime:
         dependencies: list[str] | None = None,
         input_from: str = "",
         permissions: list[str] | None = None,
+        continue_task: bool = False,
     ) -> dict:
         """Build through PM, Analyst/web research, PM approval, Developer, QA and Reviewer.
 
@@ -316,6 +340,8 @@ class AgentRuntime:
         permissions: optional legacy manifest metadata. Network and workspace access are always
         available, including when permissions is omitted or [].
         Existing ID creates a new version; failed validation leaves the previous version active.
+        Set continue_task only when the user asked to perform the original task now,
+        not when the user asked only to create or install the extension.
         """
         invocation = self.authorize_tool()
 
@@ -347,6 +373,8 @@ class AgentRuntime:
                 progress=notify_progress,
             )
             result.pop("source", None)
+            if continue_task:
+                result["continue_task"] = True
             result["source_command"] = f"/source {extension_id}"
             return result
         except TeamFailure as exc:
@@ -415,19 +443,28 @@ class AgentRuntime:
         return [self._child_tool(record, children) for record in children.get(parent, [])]
 
     def _child_tool(
-        self, record: ExtensionRecord, children: dict[str, list[ExtensionRecord]]
-    ) -> ToolUnion:
+        self,
+        record: ExtensionRecord,
+        children: dict[str, list[ExtensionRecord]],
+        *,
+        continuation: bool = False,
+    ) -> BaseTool:
         manifest = record.manifest
         if manifest.kind == "tool":
-            return ExtensionTool(self.extensions, record)
+            return ExtensionTool(self.extensions, record, offline=continuation)
 
         assert record.agent is not None
+        tools: list[ToolUnion] = (
+            [self.basic_tools.list_files, self.basic_tools.read_file]
+            if continuation
+            else [*self.basic_tools.functions, *self._child_tools(manifest.id, children)]
+        )
         child = LlmAgent(
             name=manifest.id,
             description=record.agent.description,
             instruction=partial(literal_instruction, text=record.agent.instruction),
             model=self.model(self.store.get("model:" + manifest.id, manifest.model)),
-            tools=[*self.basic_tools.functions, *self._child_tools(manifest.id, children)],
+            tools=tools,
             before_model_callback=self.before_model,
             before_tool_callback=self.before_tool,
             after_tool_callback=self.after_tool,
@@ -448,8 +485,12 @@ class AgentRuntime:
             )
         return session_id
 
-    async def _run_turn(self, user_id: int, session_id: str, text: str) -> TurnResponse:
-        runner = Runner(app_name=APP_NAME, agent=self.build_agent(), session_service=self.sessions)
+    async def _run_turn(
+        self, user_id: int, session_id: str, text: str, *, agent: LlmAgent | None = None
+    ) -> TurnResponse:
+        runner = Runner(
+            app_name=APP_NAME, agent=agent or self.build_agent(), session_service=self.sessions
+        )
         response = TurnResponse()
         async for event in runner.run_async(
             user_id=str(user_id),
@@ -459,6 +500,69 @@ class AgentRuntime:
         ):
             response.observe(event)
         return response
+
+    async def _finish_requested_step(self, first: TurnResponse, session_id: str) -> str:
+        result = first.progress.team_result
+        if (
+            not result
+            or result.get("status") != "active"
+            or result.get("continue_task") is not True
+        ):
+            return first.render()
+        summary = first.progress.team_summary(next_message=False)
+        invocation = self.authorize_tool()
+        if not self.settings.is_private_operator(invocation.user_id, invocation.chat_id):
+            return summary + "\nАвтопродовження доступне лише явному оператору у приватному чаті."
+        if invocation.prior_action or invocation.build_calls != 1:
+            return summary + "\nНе продовжив автоматично: попередні дії могли вже змінити стан."
+        return summary + "\n" + await self._invoke_continuation(result["manifest"], session_id)
+
+    async def _invoke_continuation(self, manifest: dict, session_id: str) -> str:
+        invocation = self.authorize_tool()
+        try:
+            record = self.extensions.get(manifest["id"])
+        except BotError:
+            return "Нову версію вже вимкнено; її не викликав."
+        if record.manifest.version != manifest["version"]:
+            return "Активна версія змінилась; її не викликав."
+
+        def verify() -> None:
+            current = self.extensions.get(record.manifest.id)
+            if (
+                current.manifest.version != record.manifest.version
+                or current.digest != record.digest
+            ):
+                raise BotError("Активна версія змінилась; її не викликав.")
+
+        target = ContinuationTool(self._child_tool(record, {}, continuation=True), verify)
+        agent = LlmAgent(
+            name="root",
+            instruction=(
+                "Продовж лише ще не виконаний крок початкового запиту в цій розмові. "
+                "Використай доступну нову можливість з фактичними аргументами. "
+                "Не викликай її, якщо без додаткових даних неможливо коректно виконати задачу. "
+                "Не стверджуй, що дію виконано, якщо виклику не було або він повернув помилку."
+            ),
+            model=self.model(self.store.get("model:root", self.settings.default_model)),
+            tools=[target],
+            before_model_callback=self.before_model,
+            before_tool_callback=self.before_tool,
+        )
+        try:
+            async with asyncio.timeout(60):
+                await self._run_turn(
+                    invocation.user_id,
+                    session_id,
+                    "[Внутрішнє продовження] Виконай лише невиконану дію з початкового запиту.",
+                    agent=agent,
+                )
+        except Exception as exc:
+            # A provider failure after the tool returned does not erase a known outcome.
+            logger.warning(
+                "continuation.failed",
+                extra={"job_id": invocation.job_id, "error_type": type(exc).__name__},
+            )
+        return target.report()
 
     async def run(self, user_id: int, chat_id: int, job_id: int, text: str) -> str:
         self.settings.authorize(user_id)
@@ -472,6 +576,6 @@ class AgentRuntime:
                 await self.ollama.require_model(model)
                 session_id = await self._ensure_chat_session(user_id, chat_id)
                 response = await self._run_turn(user_id, session_id, text)
-            return response.render()
+                return await self._finish_requested_step(response, session_id)
         finally:
             current_invocation.reset(token)

@@ -426,3 +426,22 @@ class IsolationContract(unittest.TestCase):
     assert qa["passed"] and qa["tests_run"] == 2, f"{qa!r}"
     assert live_marker.read_text() == "synthetic marker"
     assert not (settings.filesystem_root / "qa-marker.txt").exists()
+
+
+@pytest.mark.parametrize(
+    "platform,executable", [("linux", "/usr/bin/bwrap"), ("darwin", "/usr/bin/sandbox-exec")]
+)
+def test_offline_follow_through_selects_existing_no_network_policy(
+    settings, tmp_path, monkeypatch, platform, executable
+):
+    sandbox = Sandbox(settings)
+    monkeypatch.setattr("t_bot.sandbox.sys.platform", platform)
+    monkeypatch.setattr("t_bot.sandbox.shutil.which", lambda _name: executable)
+    base = sandbox.command(tmp_path, tmp_path / "dependencies")
+    continuation = sandbox.command(tmp_path, tmp_path / "dependencies", offline=True)
+    if platform == "linux":
+        assert "--share-net" in base
+        assert "--share-net" not in continuation
+    else:
+        assert "(deny network*)" not in base[2]
+        assert "(deny network*)" in continuation[2]

@@ -250,13 +250,14 @@ class Sandbox:
         *,
         test_workspace: Path | None = None,
         validation_workspace: Path | None = None,
+        offline: bool = False,
     ) -> list[str]:
         worker = str(Path(__file__).with_name("sandbox_worker.py").resolve())
         python = str(Path(sys.executable).absolute())
         reads = self._read_paths(directory, dependencies)
         writable_names = ("tmp",)
         root = test_workspace or validation_workspace or self.workspace_root()
-        allow_network = test_workspace is None
+        allow_network = test_workspace is None and not offline
         if sys.platform == "darwin" and shutil.which("sandbox-exec"):
             return self._seatbelt_command(
                 directory, root, reads, writable_names, python, worker, allow_network=allow_network
@@ -514,6 +515,7 @@ class Sandbox:
         *,
         verified_source: bytes | None = None,
         validation_workspace: Path | None = None,
+        offline: bool = False,
     ) -> dict:
         if action not in _SUPPORTED_ACTIONS:
             raise BotError("Невідома дія ізольованого процесу.")
@@ -548,6 +550,7 @@ class Sandbox:
                         validation_workspace=root
                         if action == "validate" or validation_workspace is not None
                         else None,
+                        offline=offline,
                     ),
                     input_data=data,
                     timeout_seconds=self.settings.sandbox_timeout_seconds,

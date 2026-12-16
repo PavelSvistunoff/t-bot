@@ -223,7 +223,9 @@ class Extensions:
                 shutil.rmtree(target)
             raise
 
-    async def invoke(self, record: ExtensionRecord, payload: dict, user_id: int) -> dict:
+    async def invoke(
+        self, record: ExtensionRecord, payload: dict, user_id: int, *, offline: bool = False
+    ) -> dict:
         self.settings.authorize(user_id)
         path = self.directory(record.manifest)
         source = self.verified_source(record, path)
@@ -233,7 +235,12 @@ class Extensions:
             raise BotError(f"Некоректні аргументи інструмента: {exc.message[:300]}") from exc
         self.store.audit(user_id, "extension.invoke", record.manifest.id)
         result = await self.sandbox.execute(
-            path, record.manifest.model_dump(), "invoke", payload, verified_source=source
+            path,
+            record.manifest.model_dump(),
+            "invoke",
+            payload,
+            verified_source=source,
+            offline=offline,
         )
         try:
             jsonschema.validate(result, record.manifest.output_schema)

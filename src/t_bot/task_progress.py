@@ -51,7 +51,7 @@ class TaskProgress:
             elif name == "send_file" and data.get("status") == "sent":
                 self.outcomes.append("Файл надіслано: " + str(data.get("filename", "")))
 
-    def team_summary(self) -> str:
+    def team_summary(self, *, next_message: bool = True) -> str:
         """Produce a factual final answer without another model call after the team finishes."""
         if self.team_result is None:
             raise BotError("Результату команди ще немає.")
@@ -72,7 +72,7 @@ class TaskProgress:
             + str(result.get("usage", ""))
             + "\nЗвіт команди: "
             + command
-            + "\nРозширення доступне з наступного повідомлення."
+            + ("\nРозширення доступне з наступного повідомлення." if next_message else "")
         )
 
     def missing_answer(self) -> str:
