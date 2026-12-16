@@ -30,6 +30,9 @@ from t_bot.tool_names import BASIC_TOOL_DESCRIPTIONS
 
 logger = logging.getLogger(__name__)
 
+# These commands may await Ollama, disk/report reads, or Telegram media delivery.
+_SLOW_COMMANDS = {"/models", "/model", "/extension", "/screenshot", "/build", "/builds"}
+
 
 def chunks(text: str, limit: int = 3500) -> list[str]:
     if limit < 2:
@@ -126,10 +129,13 @@ class TelegramAdapter:
             .build()
         )
         self.application.add_handler(
-            MessageHandler(filters.UpdateType.MESSAGE & filters.TEXT, self.handle)
+            MessageHandler(filters.UpdateType.MESSAGE & filters.TEXT, self.receive)
         )
         self.application.add_error_handler(self.on_error)
         self.sender: asyncio.Task | None = None
+        self._slow_command: asyncio.Task[None] | None = None
+        self._slow_update_id: int | None = None
+        self._accepting_slow_commands = True
         self.initialized = False
         self.sending = True
         self._outbox_resume_at = 0.0
@@ -216,6 +222,71 @@ class TelegramAdapter:
                 "height": image.height,
             }
 
+    async def receive(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        """Keep the ordered Telegram intake free while one slow command runs."""
+        if not update.effective_user or not update.effective_chat or not update.effective_message:
+            return
+        user_id = update.effective_user.id
+        text = (update.effective_message.text or "").lstrip()
+        addressee = _command_addressee(text)
+        if addressee and addressee.casefold() != context.bot.username.casefold():
+            return
+        command = _shortcut_command(text) or _first_word(text).partition("@")[0].casefold()
+        if command not in _SLOW_COMMANDS or not self.settings.allows(user_id):
+            await self.handle(update, context)
+            return
+        running = self._slow_command is not None and not self._slow_command.done()
+        if (running and self._slow_update_id == update.update_id) or self.store.has_update(
+            update.update_id
+        ):
+            return
+        if not self._accepting_slow_commands or running:
+            await self._notify_slow_command_busy(update.effective_chat.id, context.bot)
+            return
+        self._slow_update_id = update.update_id
+        self._slow_command = self.application.create_task(
+            self._execute_slow_command(update, context),
+            update=update,
+            name="telegram-slow-command",
+        )
+
+    async def _execute_slow_command(
+        self, update: Update, context: ContextTypes.DEFAULT_TYPE
+    ) -> None:
+        try:
+            await self.handle(update, context)
+        except asyncio.CancelledError:
+            if chat := update.effective_chat:
+                try:
+                    await self.store.retry_write(
+                        lambda: self.store.notify(
+                            chat.id,
+                            "Команду перервано. Вона могла вже змінити стан або надіслати файл; "
+                            "перевірте результат перед повтором.",
+                        )
+                    )
+                except sqlite3.Error as exc:
+                    logger.warning(
+                        "telegram.control_interruption_notice_failed",
+                        extra={"error_type": type(exc).__name__},
+                    )
+            raise
+
+    async def _notify_slow_command_busy(self, chat_id: int, bot: Bot) -> None:
+        message = "Бот зайнятий іншою командою або завершує роботу. Цю команду не розпочато."
+        try:
+            await self.store.retry_write(lambda: self.store.notify(chat_id, message))
+        except sqlite3.OperationalError as exc:
+            if not is_sqlite_locked(exc):
+                raise
+            await send_text(bot, chat_id, message)
+
+    async def _stop_slow_command(self) -> None:
+        self._accepting_slow_commands = False
+        if task := self._slow_command:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
     async def handle(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         if not update.effective_user or not update.effective_chat or not update.effective_message:
             return
@@ -281,7 +352,7 @@ class TelegramAdapter:
                 )
                 return format_datetime(current_datetime(self.settings.bot_timezone))
             case "/status":
-                return await self._status(user_id, chat_id)
+                return self._status(user_id, chat_id)
             case "/builds":
                 return await self._list_build_reports(user_id)
             case "/build":
@@ -384,15 +455,10 @@ class TelegramAdapter:
         self.store.set(key, self.store.get(key, 0) + 1)
         return "Розпочато нову сесію."
 
-    async def _status(self, user_id: int, chat_id: int) -> str:
-        try:
-            models = await self.ollama.models()
-            health = "Ollama: доступна"
-        except BotError:
-            models, health = [], "Ollama: недоступна"
+    def _status(self, user_id: int, chat_id: int) -> str:
         model = self.store.get("model:root", self.settings.default_model)
         return (
-            f"{health}\nМодель: {model} ({'встановлена' if model in models else 'відсутня'})\n"
+            f"Модель: {model} (доступність: /models)\n"
             f"Черга: {self.jobs.queue.qsize()}\n"
             + json.dumps(self.store.jobs(user_id, chat_id), ensure_ascii=False, indent=2)
         )
@@ -480,12 +546,14 @@ class TelegramAdapter:
         self.sender = asyncio.create_task(self.deliver(), name="telegram-outbox")
 
     async def stop_polling(self) -> None:
+        await self._stop_slow_command()
         if self.application.updater and self.application.updater.running:
             await self.application.updater.stop()
         if self.application.running:
             await self.application.stop()
 
     async def close(self) -> None:
+        await self._stop_slow_command()
         self.sending = False
         if self.sender:
             self.sender.cancel()

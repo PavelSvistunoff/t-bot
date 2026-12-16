@@ -145,3 +145,63 @@ def test_job_claim_marks_running_and_enqueues_exactly_one_start_notice(store):
     assert store.begin_job(100) is None
     assert store.begin_job(999) is None
     assert [row["text"] for row in store.pending_messages()] == ["Виконую задачу 100…"]
+
+
+def test_recovery_distinguishes_unstarted_and_uncertain_work(store):
+    store.enqueue(100, 1, 5, "queued")
+    store.enqueue(101, 1, 5, "already started")
+    assert store.begin_job(101) is not None
+
+    store.recover()
+    assert store.job(100)["status"] == "interrupted"
+    assert "до початку виконання" in store.job(100)["result"]
+    assert store.job(101)["status"] == "interrupted"
+    assert "Дії могли вже відбутися" in store.job(101)["result"]
+    assert not store.claim_update(101)
+    messages = store.pending_messages()
+    store.recover()
+    assert store.pending_messages() == messages
+
+
+def test_recovery_after_process_exit_does_not_replay_completed_side_effect(tmp_path):
+    import subprocess
+    import sys
+
+    from t_bot.store import Store
+
+    database = tmp_path / "state.sqlite3"
+    marker = tmp_path / "marker.txt"
+    process = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            """
+import os
+import sys
+from pathlib import Path
+from t_bot.store import Store
+
+store = Store(Path(sys.argv[1]))
+store.enqueue(100, 1, 5, "synthetic operation")
+store.begin_job(100)
+with Path(sys.argv[2]).open("a", encoding="utf-8") as marker:
+    marker.write("one operation\\n")
+os._exit(7)  # No graceful shutdown or saved result.
+""",
+            str(database),
+            str(marker),
+        ],
+        check=False,
+        timeout=10,
+    )
+    assert process.returncode == 7
+
+    store = Store(database)
+    try:
+        store.recover()
+        assert store.job(100)["status"] == "interrupted"
+        assert "перевірте стан перед повтором" in store.job(100)["result"]
+        assert not store.enqueue(100, 1, 5, "duplicated update")
+        assert marker.read_text(encoding="utf-8") == "one operation\n"
+    finally:
+        store.close()

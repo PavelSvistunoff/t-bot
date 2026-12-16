@@ -117,7 +117,10 @@ class Jobs:
             raise BotError("Доступ до задачі заборонено.")
         if job["status"] not in {"queued", "running"}:
             return "Задача вже завершена."
-        if not self.store.finish(job_id, "cancelled", f"Задачу {job_id} скасовано."):
+        result = f"Задачу {job_id} скасовано."
+        if job["status"] == "running":
+            result += " Дії до скасування могли вже відбутися."
+        if not self.store.finish(job_id, "cancelled", result):
             return "Задача вже завершена."
         self.queue.remove_pending(job_id)
         task = self.running.get(job_id)
@@ -158,7 +161,10 @@ class Jobs:
         try:
             await self.store.retry_write(
                 lambda: self.store.finish(
-                    job_id, "interrupted", f"Задачу {job_id} перервано через помилку сховища."
+                    job_id,
+                    "interrupted",
+                    f"Задачу {job_id} перервано через помилку сховища. "
+                    "Стан дій не підтверджено; перевірте його перед повтором.",
                 )
             )
         except sqlite3.Error:
@@ -175,7 +181,12 @@ class Jobs:
             job_id = job["id"]
             if self.store.job(job_id)["status"] != "cancelled":
                 await self.store.retry_write(
-                    lambda: self.store.finish(job_id, "interrupted", f"Задачу {job_id} перервано.")
+                    lambda: self.store.finish(
+                        job_id,
+                        "interrupted",
+                        f"Задачу {job_id} перервано під час виконання. "
+                        "Дії могли вже відбутися; перевірте стан перед повтором.",
+                    )
                 )
             raise
 

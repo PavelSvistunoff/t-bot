@@ -206,7 +206,10 @@ class Store:
         with self.transaction() as db:
             rows = db.execute(
                 "UPDATE jobs SET status='interrupted', "
-                "result='Задачу ' || id || ' перервано. Надішліть запит повторно.' "
+                "result=CASE status "
+                "WHEN 'queued' THEN 'Задачу ' || id || ' перервано до початку виконання.' "
+                "ELSE 'Задачу ' || id || ' перервано під час виконання. "
+                "Дії могли вже відбутися; перевірте стан перед повтором.' END "
                 "WHERE status IN ('queued','running') RETURNING chat_id,result"
             ).fetchall()
             db.executemany("INSERT INTO outbox(chat_id,text) VALUES (?,?)", rows)

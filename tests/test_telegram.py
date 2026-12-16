@@ -300,15 +300,15 @@ async def test_new_session_refuses_pending_jobs_and_advances_once(outbox_adapter
     assert store.get(generation_key) == 1
 
 
-async def test_status_reports_jobs_even_when_ollama_is_unavailable(
-    outbox_adapter, store, monkeypatch
-):
+async def test_status_reports_jobs_without_calling_ollama(outbox_adapter, store, monkeypatch):
     store.enqueue(708, 1, 5, "pending request")
-    monkeypatch.setattr(outbox_adapter.ollama, "models", AsyncMock(side_effect=BotError("offline")))
+    models = AsyncMock(side_effect=BotError("offline"))
+    monkeypatch.setattr(outbox_adapter.ollama, "models", models)
 
     status = await outbox_adapter.command("/status", 1, 5)
 
-    assert "Ollama: недоступна" in status
+    models.assert_not_awaited()
+    assert "доступність: /models" in status
     assert "Модель:" in status
     assert "Черга:" in status
     assert "708" in status
@@ -467,3 +467,50 @@ async def test_cancel_reports_unconfirmed_status_if_the_database_stays_busy(outb
 
     await outbox_adapter.handle(update, context)
     assert store.job(job_id)["status"] == "cancelled"
+
+
+@pytest.mark.parametrize("slow_text", ["/models", "/model other", "що на екрані"])
+async def test_intake_controls_stay_fast_while_external_command_waits(
+    outbox_adapter, store, monkeypatch, slow_text
+):
+    started = asyncio.Event()
+
+    async def stalled(*_args):
+        started.set()
+        await asyncio.Future()
+
+    def spawn(coroutine, *, update, name):
+        return asyncio.create_task(coroutine, name=name)
+
+    outbox_adapter.application.create_task = spawn
+    monkeypatch.setattr(outbox_adapter.ollama, "models", stalled)
+    monkeypatch.setattr(outbox_adapter.ollama, "require_model", stalled)
+    monkeypatch.setattr(outbox_adapter, "send_screenshot", stalled)
+    bot = SimpleNamespace(username="MyBot", send_message=AsyncMock())
+    context = SimpleNamespace(bot=bot)
+
+    def update(update_id, text, chat_id):
+        return SimpleNamespace(
+            effective_user=SimpleNamespace(id=1),
+            effective_chat=SimpleNamespace(id=chat_id),
+            effective_message=SimpleNamespace(text=text),
+            update_id=update_id,
+        )
+
+    outbox_adapter.jobs.submit(910, 1, 55, "queued task")
+    try:
+        await asyncio.wait_for(outbox_adapter.receive(update(911, slow_text, 5), context), 1)
+        await asyncio.wait_for(started.wait(), 1)
+        await asyncio.wait_for(outbox_adapter.receive(update(912, "/status", 55), context), 1)
+        await asyncio.wait_for(outbox_adapter.receive(update(913, "/cancel 910", 55), context), 1)
+        await outbox_adapter.receive(update(914, "/models", 5), context)
+        assert store.job(910)["status"] == "cancelled"
+        assert not store.has_update(914)
+        texts = [row["text"] for row in store.pending_messages()]
+        assert any("Черга:" in text and "910" in text for text in texts)
+        assert any("Цю команду не розпочато" in text for text in texts)
+    finally:
+        await outbox_adapter._stop_slow_command()
+
+    assert any("Команду перервано" in row["text"] for row in store.pending_messages())
+    bot.send_message.assert_not_awaited()
