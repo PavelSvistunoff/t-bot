@@ -9,7 +9,6 @@ import shutil
 import stat
 import tempfile
 from pathlib import Path
-from typing import Literal
 from uuid import uuid4
 
 import jsonschema
@@ -245,7 +244,7 @@ class Extensions:
     async def manage(
         self,
         extension_id: str,
-        action: Literal["enable", "disable", "delete", "rollback"],
+        action: str,
         user_id: int,
         version: int | None = None,
     ) -> str:

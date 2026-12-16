@@ -55,25 +55,50 @@ def normalize_request(text: str) -> str:
     return " ".join(text.casefold().split()).strip(' ?!.,…«»"“”')
 
 
-def is_screenshot_request(text: str) -> bool:
+_SHORTCUT_PHRASES = {
+    "допомога": "/help",
+    "help": "/help",
+    "котра година": "/time",
+    "скока время": "/time",
+    "що зараз на екрані": "/screenshot",
+    "що на екрані": "/screenshot",
+}
+
+
+def _first_word(text: str) -> str:
+    words = text.split(maxsplit=1)
+    return words[0] if words else ""
+
+
+def _command_addressee(text: str) -> str:
+    if not text.startswith("/"):
+        return ""
+    return _first_word(text).partition("@")[2]
+
+
+def _shortcut_command(text: str) -> str | None:
     normalized = normalize_request(text)
-    if normalized in {"що зараз на екрані", "що на екрані"}:
-        return True
-    return bool(normalized) and normalized.split()[0].split("@")[0] == "/screenshot"
+    if phrase_command := _SHORTCUT_PHRASES.get(normalized):
+        return phrase_command
+
+    # Help uses the literal first token. Time and screenshot also accept surrounding punctuation.
+    raw_command = _first_word(text).partition("@")[0].casefold()
+    if raw_command in {"/help", "/start"}:
+        return "/help"
+    normalized_command = _first_word(normalized).partition("@")[0]
+    return normalized_command if normalized_command in {"/time", "/screenshot"} else None
+
+
+def is_screenshot_request(text: str) -> bool:
+    return _shortcut_command(text) == "/screenshot"
 
 
 def is_time_request(text: str) -> bool:
-    normalized = normalize_request(text)
-    if normalized in {"котра година", "скока время"}:
-        return True
-    return bool(normalized) and normalized.split()[0].split("@")[0] == "/time"
+    return _shortcut_command(text) == "/time"
 
 
 def is_help_request(text: str) -> bool:
-    if normalize_request(text) in {"допомога", "help"}:
-        return True
-    words = text.split(maxsplit=1)
-    return bool(words) and words[0].partition("@")[0].casefold() in {"/help", "/start"}
+    return _shortcut_command(text) == "/help"
 
 
 class TelegramAdapter:
@@ -196,30 +221,23 @@ class TelegramAdapter:
         user_id, chat_id = update.effective_user.id, update.effective_chat.id
         text = update.effective_message.text or ""
         command_text = text.lstrip()
-        if command_text.startswith("/"):
-            target = command_text.split(maxsplit=1)[0].partition("@")[2]
-            if target and target.casefold() != context.bot.username.casefold():
-                return
+        addressee = _command_addressee(command_text)
+        if addressee and addressee.casefold() != context.bot.username.casefold():
+            return
+
         try:
             self.settings.authorize(user_id)
-            screen_request = is_screenshot_request(text)
-            time_request = is_time_request(text)
-            help_request = is_help_request(text)
-            if screen_request or time_request or help_request:
-                if self.store.claim_update(update.update_id):
-                    if help_request:
-                        self.store.notify(chat_id, await self.command("/help", user_id, chat_id))
-                    elif time_request:
-                        self.store.notify(chat_id, await self.command("/time", user_id, chat_id))
-                    else:
-                        await self.send_screenshot(user_id, chat_id)
-                return
-            if not command_text.startswith("/"):
+            shortcut = _shortcut_command(text)
+            if shortcut is None and not command_text.startswith("/"):
                 self.jobs.submit(update.update_id, user_id, chat_id, text)
                 return
+
             if not self.store.claim_update(update.update_id):
                 return
-            response = await self.command(command_text, user_id, chat_id)
+            if shortcut == "/screenshot":
+                await self.send_screenshot(user_id, chat_id)
+                return
+            response = await self.command(shortcut or command_text, user_id, chat_id)
             self.store.notify(chat_id, response)
         except (BotError, ValueError) as exc:
             message = str(exc) if isinstance(exc, BotError) else "Некоректні аргументи. /help"
@@ -233,56 +251,66 @@ class TelegramAdapter:
         parts = text.split()
         command = parts[0].split("@")[0].lower()
         args = parts[1:]
-        if command in {"/start", "/help"}:
-            self.store.audit(user_id, "help.read", "")
-            return render_help(record.manifest for record in self.extensions.records())
-        if command == "/builds":
-            reports = await asyncio.to_thread(self.extensions.team.reports, user_id)
-            return (
-                json.dumps(reports, ensure_ascii=False, indent=2) if reports else "Конвеєрів немає."
-            )
-        if command == "/build":
-            if len(args) != 1:
-                raise BotError("/build BUILD_ID")
-            report = await asyncio.to_thread(self.extensions.team.report, args[0], user_id)
-            return json.dumps(report, ensure_ascii=False, indent=2)
-        if command == "/time":
-            self.store.audit(user_id, "clock.read", self.settings.bot_timezone)
-            return format_datetime(current_datetime(self.settings.bot_timezone))
-        if command == "/models":
-            return "\n".join(await self.ollama.models()) or "Моделей немає."
-        if command == "/model":
-            return await self._model_command(args, user_id)
-        if command in {"/agents", "/tools", "/extensions"}:
-            return self._list_extensions(command)
-        if command == "/source":
-            if len(args) not in {1, 2}:
-                raise BotError("/source ID [VERSION]")
-            record = self.extensions.get(args[0], int(args[1]) if len(args) == 2 else None)
-            source = self.extensions.verified_source(
-                record, self.extensions.directory(record.manifest)
-            ).decode("utf-8")
-            return record.manifest.model_dump_json(indent=2) + "\n\n" + source
-        if command == "/extension":
-            if len(args) not in {2, 3}:
-                raise BotError("/extension enable|disable|delete|rollback ID [VERSION]")
-            return await self.extensions.manage(
-                args[1],
-                args[0],  # type: ignore[arg-type]
-                user_id,
-                int(args[2]) if len(args) > 2 else None,
-            )
-        if command == "/cancel":
-            if len(args) != 1:
-                raise BotError("/cancel TASK_ID")
-            return self.jobs.cancel(int(args[0]), user_id, chat_id)
-        if command == "/new":
-            return self._start_new_session(user_id, chat_id)
-        if command == "/restart":
-            return self.restart.request(user_id, chat_id, "Telegram /restart")
-        if command == "/status":
-            return await self._status(user_id, chat_id)
-        return "Невідома команда. /help"
+        match command:
+            case "/start" | "/help":
+                self.store.audit(user_id, "help.read", "")
+                return render_help(record.manifest for record in self.extensions.records())
+            case "/time":
+                self.store.audit(user_id, "clock.read", self.settings.bot_timezone)
+                return format_datetime(current_datetime(self.settings.bot_timezone))
+            case "/status":
+                return await self._status(user_id, chat_id)
+            case "/builds":
+                return await self._list_build_reports(user_id)
+            case "/build":
+                return await self._read_build_report(args, user_id)
+            case "/models":
+                return "\n".join(await self.ollama.models()) or "Моделей немає."
+            case "/model":
+                return await self._model_command(args, user_id)
+            case "/agents" | "/tools" | "/extensions":
+                return self._list_extensions(command)
+            case "/source":
+                return self._read_extension_source(args)
+            case "/extension":
+                return await self._manage_extension(args, user_id)
+            case "/cancel":
+                if len(args) != 1:
+                    raise BotError("/cancel TASK_ID")
+                return self.jobs.cancel(int(args[0]), user_id, chat_id)
+            case "/new":
+                return self._start_new_session(user_id, chat_id)
+            case "/restart":
+                return self.restart.request(user_id, chat_id, "Telegram /restart")
+            case _:
+                return "Невідома команда. /help"
+
+    async def _list_build_reports(self, user_id: int) -> str:
+        reports = await asyncio.to_thread(self.extensions.team.reports, user_id)
+        return json.dumps(reports, ensure_ascii=False, indent=2) if reports else "Конвеєрів немає."
+
+    async def _read_build_report(self, args: list[str], user_id: int) -> str:
+        if len(args) != 1:
+            raise BotError("/build BUILD_ID")
+        report = await asyncio.to_thread(self.extensions.team.report, args[0], user_id)
+        return json.dumps(report, ensure_ascii=False, indent=2)
+
+    def _read_extension_source(self, args: list[str]) -> str:
+        if len(args) not in {1, 2}:
+            raise BotError("/source ID [VERSION]")
+        extension_id = args[0]
+        version = int(args[1]) if len(args) == 2 else None
+        record = self.extensions.get(extension_id, version)
+        directory = self.extensions.directory(record.manifest)
+        source = self.extensions.verified_source(record, directory).decode("utf-8")
+        return record.manifest.model_dump_json(indent=2) + "\n\n" + source
+
+    async def _manage_extension(self, args: list[str], user_id: int) -> str:
+        if len(args) not in {2, 3}:
+            raise BotError("/extension enable|disable|delete|rollback ID [VERSION]")
+        action, extension_id = args[:2]
+        version = int(args[2]) if len(args) == 3 else None
+        return await self.extensions.manage(extension_id, action, user_id, version)
 
     async def _model_command(self, args: list[str], user_id: int) -> str:
         if not args:

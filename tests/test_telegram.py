@@ -309,3 +309,57 @@ async def test_status_reports_jobs_even_when_ollama_is_unavailable(
     assert "Модель:" in status
     assert "Черга:" in status
     assert "708" in status
+
+
+@pytest.mark.parametrize(
+    ("text", "command_text", "queued"),
+    [
+        ("  «Котра   година?!»  ", "/time", False),
+        ("  /START@myBOT argument", "/help", False),
+        ("  /status@MYBOT argument", "/status@MYBOT argument", False),
+        ("  /help@OtherBot", None, False),
+        ("  Котра година була вчора?  ", None, True),
+        ("«/TIME»", "/time", False),
+        ("«/help»", None, True),
+    ],
+    ids=[
+        "spoken-shortcut",
+        "addressed-alias",
+        "addressed-command",
+        "other-bot",
+        "ordinary-task",
+        "quoted-clock",
+        "quoted-help-is-text",
+    ],
+)
+async def test_message_routing_preserves_shortcuts_and_delivers_only_once(
+    outbox_adapter, store, monkeypatch, text, command_text, queued
+):
+    user_id, chat_id, update_id = 1, -50, 805
+    context = SimpleNamespace(bot=SimpleNamespace(username="MyBot", send_message=AsyncMock()))
+    update = SimpleNamespace(
+        effective_user=SimpleNamespace(id=user_id),
+        effective_chat=SimpleNamespace(id=chat_id),
+        effective_message=SimpleNamespace(text=text),
+        update_id=update_id,
+    )
+    reply = AsyncMock(return_value="Command response")
+    monkeypatch.setattr(outbox_adapter, "command", reply)
+    await outbox_adapter.handle(update, context)
+    await outbox_adapter.handle(update, context)
+
+    messages = [message["text"] for message in store.pending_messages()]
+    if command_text is None:
+        reply.assert_not_awaited()
+    else:
+        reply.assert_awaited_once_with(command_text, user_id, chat_id)
+        assert messages == ["Command response"]
+    if queued:
+        assert messages == [f"Задачу {update_id} додано до черги. /cancel {update_id}"]
+        assert store.job(update_id)["text"] == text
+        assert outbox_adapter.jobs.queue.qsize() == 1
+    else:
+        assert outbox_adapter.jobs.queue.empty()
+        if command_text is None:
+            assert not messages
+    context.bot.send_message.assert_not_awaited()
