@@ -194,6 +194,9 @@ class Settings(BaseSettings):
         # An empty list deliberately selects the public mode.
         return not self.allowed_user_ids or user_id in self.allowed_user_ids
 
+    def is_private_operator(self, user_id: int, chat_id: int) -> bool:
+        return user_id > 0 and chat_id == user_id and user_id in self.allowed_user_ids
+
     def authorize(self, user_id: int) -> None:
         if not self.allows(user_id):
             raise BotError("Доступ заборонено.")

@@ -222,6 +222,37 @@ class FileSystem:
                     pass  # The atomic rename consumes the temporary file on success.
         return {"path": str(Path(*parts)), "written_bytes": len(data)}
 
+    def create_attachment(self, path: str, data: bytearray, max_bytes: int) -> None:
+        """Atomically publish a new binary file without replacing any existing entry."""
+        if not 1 <= len(data) <= max_bytes:
+            raise BotError("Розмір документа поза дозволеним лімітом.")
+        validate_workspace_root(self.root, self.protected_paths)
+        parts = self._parts(path)
+        if not parts:
+            raise BotError("Укажіть файл, а не кореневий каталог.")
+        temporary = ".upload-" + secrets.token_hex(12)
+        with self._directory(parts[:-1], create=True) as directory:
+            descriptor = os.open(
+                temporary,
+                os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                0o600,
+                dir_fd=directory,
+            )
+            try:
+                with os.fdopen(descriptor, "wb") as stream:
+                    stream.write(data)
+                    stream.flush()
+                    os.fsync(stream.fileno())
+                os.link(
+                    temporary,
+                    parts[-1],
+                    src_dir_fd=directory,
+                    dst_dir_fd=directory,
+                    follow_symlinks=False,
+                )
+            finally:
+                os.unlink(temporary, dir_fd=directory)
+
     def create_directory(self, path: str) -> dict:
         parts = self._parts(path)
         with self._directory(parts, create=True):

@@ -23,6 +23,7 @@ from t_bot.errors import BotError
 from t_bot.extensions import Extensions
 from t_bot.help_guide import render_help
 from t_bot.host_admin import HOST_COMMANDS, HostAdmin
+from t_bot.incoming_documents import SAVE_DOCUMENT, IncomingDocuments
 from t_bot.jobs import Jobs
 from t_bot.ollama import Ollama
 from t_bot.screenshot import ScreenCapture, ScreenImage
@@ -123,6 +124,7 @@ class TelegramAdapter:
         self.jobs = jobs
         self.restart = restart
         self.host = HostAdmin(settings, store)
+        self.incoming_documents = IncomingDocuments(settings, store)
         self.application = (
             Application.builder()
             .token(
@@ -132,6 +134,9 @@ class TelegramAdapter:
         )
         self.application.add_handler(
             MessageHandler(filters.UpdateType.MESSAGE & filters.TEXT, self.receive)
+        )
+        self.application.add_handler(
+            MessageHandler(filters.UpdateType.MESSAGE & filters.Document.ALL, self.receive_document)
         )
         self.application.add_error_handler(self.on_error)
         self.sender: asyncio.Task | None = None
@@ -223,6 +228,22 @@ class TelegramAdapter:
                 "height": image.height,
             }
 
+    async def receive_document(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        user, chat, message = update.effective_user, update.effective_chat, update.effective_message
+        if not user or not chat or not message or not message.document:
+            return
+        try:
+            await self.incoming_documents.offer(
+                update.update_id, user.id, chat.id, message.document
+            )
+        except BotError as exc:
+            # Do not echo any file metadata into an unauthorized chat.
+            await send_text(context.bot, chat.id, str(exc))
+        except sqlite3.OperationalError as exc:
+            if not is_sqlite_locked(exc):
+                raise
+            await send_text(context.bot, chat.id, "Сховище зайняте. Надішліть документ пізніше.")
+
     async def receive(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         """Keep the ordered Telegram intake free while one slow command runs."""
         if not update.effective_user or not update.effective_chat or not update.effective_message:
@@ -235,6 +256,10 @@ class TelegramAdapter:
         command = _shortcut_command(text) or _first_word(text).partition("@")[0].casefold()
         if command in HOST_COMMANDS and self.host.allowed(user_id, update.effective_chat.id):
             await self._defer_command("host", update, context)
+        elif command == SAVE_DOCUMENT and self.settings.is_private_operator(
+            user_id, update.effective_chat.id
+        ):
+            await self._defer_command("upload", update, context)
         elif command in _SLOW_COMMANDS and self.settings.allows(user_id):
             await self._defer_command("general", update, context)
         else:
@@ -356,6 +381,10 @@ class TelegramAdapter:
         args = parts[1:]
         if command in HOST_COMMANDS:
             return await self.host.dispatch(command, args, user_id, chat_id)
+        if command == SAVE_DOCUMENT:
+            return await self.incoming_documents.confirm(
+                args, user_id, chat_id, self.application.bot
+            )
         return await self._standard_command(command, args, user_id, chat_id)
 
     async def _standard_command(

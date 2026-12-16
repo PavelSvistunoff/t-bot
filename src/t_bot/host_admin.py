@@ -114,7 +114,7 @@ class HostAdmin:
         self.pending: dict[int, PendingRestart] = {}
 
     def allowed(self, user_id: int, chat_id: int) -> bool:
-        return user_id > 0 and chat_id == user_id and user_id in self.settings.allowed_user_ids
+        return self.settings.is_private_operator(user_id, chat_id)
 
     async def dispatch(self, command: str, args: list[str], user_id: int, chat_id: int) -> str:
         if not self.allowed(user_id, chat_id):
