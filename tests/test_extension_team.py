@@ -703,3 +703,101 @@ async def test_rework_preserves_or_resets_the_suite_at_the_correct_boundary(
     assert len(development_contexts) == (2 if rework_target == "pm" else 1)
     assert len(pm_revisions) == int(rework_target == "pm")
     assert executions == [SOURCE, SOURCE]
+
+
+@pytest.mark.parametrize(
+    ("native", "recovery_passes"),
+    [
+        pytest.param(False, True, id="offline-recovery-activates"),
+        pytest.param(False, False, id="offline-failed-recovery-keeps-previous"),
+        pytest.param(True, True, marks=pytest.mark.sandbox, id="native-qa-and-invocation"),
+    ],
+)
+async def test_recovery_reuses_qa_and_only_publishes_an_approved_version(
+    components, settings, monkeypatch, native, recovery_passes
+):
+    _, extensions, sandbox, _ = components
+    team = extensions.team
+    settings.extension_team_recovery_enabled = True
+    settings.extension_team_max_rounds = 1
+    settings.extension_team_max_calls = 24
+    settings.extension_team_fallback_models = ["fallback"]
+    research(team, monkeypatch)
+
+    if not native:
+
+        async def simulate_sandbox(
+            directory, manifest, action, payload, *, verified_source=None, **kwargs
+        ):
+            source = (
+                verified_source.decode()
+                if verified_source is not None
+                else (directory / "extension.py").read_text()
+            )
+            incorrect = "+ 1" in source
+            if action == "test":
+                assert (directory / "tests.py").read_text() == TESTS
+                return {
+                    "passed": not incorrect,
+                    "tests_run": 3,
+                    "failures": ["Expected 6, got 7"] if incorrect else [],
+                    "errors": [],
+                }
+            if action == "validate":
+                return {"doubled": 2 * manifest["example"]["number"] + int(incorrect)}
+            assert action == "invoke"
+            return {"doubled": 2 * payload["number"] + int(incorrect)}
+
+        monkeypatch.setattr(sandbox, "execute", simulate_sandbox)
+
+    previous = await extensions.install(Manifest.model_validate(artifact()["manifest"]), SOURCE, 1)
+    developer_models = []
+    qa_writes = 0
+
+    async def ask(role, model, context, schema):
+        nonlocal qa_writes
+        fields = schema["properties"]
+        if role == "Developer":
+            developer_models.append(model)
+            proposal = artifact()
+            proposal["manifest"].update(version=2, model="primary")
+            if len(developer_models) == 1 or not recovery_passes:
+                proposal["source"] = SOURCE.replace("number * 2}", "number * 2 + 1}")
+            else:
+                assert '"candidate": {}' in context
+            return proposal
+        if role == "QA" and "tests" in fields:
+            qa_writes += 1
+            return {"tests": TESTS, "notes": "Independent happy, failure and boundary tests"}
+        if role == "QA":
+            execution = json.JSONDecoder().raw_decode(context)[0]["test_results"]
+            return {"decision": "approve" if execution["passed"] else "developer", "findings": []}
+        if role == "Reviewer":
+            return {"decision": "approve", "findings": []}
+        if "queries" in fields:
+            return {"queries": ["Python docs"]}
+        return spec()
+
+    monkeypatch.setattr(team.roles, "ask", ask)
+    if recovery_passes:
+        result = await extensions.create("Double integers", "tool", "doubler", "root", "primary", 1)
+        report = team.report(result["team_run_id"], 1)
+        assert result["status"] == "active"
+    else:
+        with pytest.raises(TeamFailure) as failure:
+            await extensions.create("Double integers", "tool", "doubler", "root", "primary", 1)
+        report = team.report(failure.value.report["id"], 1)
+
+    assert developer_models == ["primary", "fallback"] and qa_writes == 1
+    outcomes = [event["data"] for event in report["events"] if event["stage"] == "QAExecution"]
+    assert [outcome["passed"] for outcome in outcomes] == [False, recovery_passes]
+    assert all(outcome["tests_run"] == 3 for outcome in outcomes)
+    assert report["tests"] == TESTS
+    active = extensions.get("doubler")
+    assert active.manifest.version == (2 if recovery_passes else previous.manifest.version)
+    assert report["status"] == ("active" if recovery_passes else "failed")
+    assert await extensions.invoke(active, {"number": 5}, 1) == {"doubled": 10}
+    if recovery_passes:
+        assert (extensions.directory(active.manifest) / "tests.py").read_text() == TESTS
+    else:
+        assert extensions.records(active_only=False) == [previous]
