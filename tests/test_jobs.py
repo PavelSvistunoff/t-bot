@@ -151,3 +151,83 @@ async def test_worker_retries_transient_claim_and_keeps_processing(settings, sto
         assert store.job(101)["status"] == "done"
     finally:
         await jobs.shutdown()
+
+
+@pytest.mark.parametrize(
+    ("sqlite_code", "failed_writes", "expected_attempts", "expected_status"),
+    [
+        (sqlite3.SQLITE_BUSY_SNAPSHOT, 1, 2, "done"),
+        (sqlite3.SQLITE_LOCKED, 5, 3, "interrupted"),
+        (sqlite3.SQLITE_FULL, 5, 1, "interrupted"),
+    ],
+    ids=["transient-lock-recovers-result", "retry-budget-exhausted", "disk-full-is-not-retried"],
+)
+async def test_completion_storage_errors_never_rerun_provider(
+    settings, store, monkeypatch, sqlite_code, failed_writes, expected_attempts, expected_status
+):
+    runtime = RecordingRuntime()
+    runtime.release.set()
+    jobs = Jobs(settings, store, runtime)
+    original_finish = store.finish
+    writes = 0
+
+    def finish(job_id, status, result):
+        nonlocal writes
+        if status == "done":
+            writes += 1
+            if writes <= failed_writes:
+                error = sqlite3.OperationalError("storage unavailable")
+                error.sqlite_errorcode = sqlite_code
+                raise error
+        return original_finish(job_id, status, result)
+
+    monkeypatch.setattr(store, "finish", finish)
+    jobs.start()
+    try:
+        jobs.submit(100, 1, 5, "computed result")
+        await asyncio.wait_for(jobs.queue.join(), 2)
+        assert writes == expected_attempts
+        assert runtime.started == [100]
+        job = store.job(100)
+        assert job["status"] == expected_status
+        messages = [message["text"] for message in store.pending_messages()]
+        if expected_status == "done":
+            assert job["result"] == "COMPUTED RESULT"
+            assert messages.count("COMPUTED RESULT") == 1
+        else:
+            assert "помилку сховища" in job["result"]
+            assert "COMPUTED RESULT" not in messages
+            assert not any("Помилка моделі" in message for message in messages)
+    finally:
+        await jobs.shutdown()
+
+
+async def test_cancel_while_waiting_to_save_result_does_not_publish_it(
+    settings, store, monkeypatch
+):
+    runtime = RecordingRuntime()
+    runtime.release.set()
+    jobs = Jobs(settings, store, runtime)
+    first_write = asyncio.Event()
+    original_finish = store.finish
+
+    def finish(job_id, status, result):
+        if status == "done":
+            first_write.set()
+            error = sqlite3.OperationalError("temporarily busy")
+            error.sqlite_errorcode = sqlite3.SQLITE_BUSY
+            raise error
+        return original_finish(job_id, status, result)
+
+    monkeypatch.setattr(store, "finish", finish)
+    jobs.start()
+    try:
+        jobs.submit(100, 1, 5, "should not publish")
+        await asyncio.wait_for(first_write.wait(), 2)
+        assert jobs.cancel(100, 1, 5) == "Скасування запитано."
+        await asyncio.wait_for(jobs.queue.join(), 2)
+        assert store.job(100)["status"] == "cancelled"
+        assert runtime.started == [100]
+        assert "SHOULD NOT PUBLISH" not in [message["text"] for message in store.pending_messages()]
+    finally:
+        await jobs.shutdown()

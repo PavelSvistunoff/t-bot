@@ -2,13 +2,30 @@ import asyncio
 import logging
 import sqlite3
 from collections import deque
+from collections.abc import Callable
 
 from t_bot.config import Settings
 from t_bot.errors import BotError
 from t_bot.runtime import AgentRuntime
-from t_bot.store import Store
+from t_bot.store import JobRow, Store
 
 logger = logging.getLogger(__name__)
+
+type ConversationKey = tuple[int, int]  # (user_id, chat_id)
+_SQLITE_RETRY_DELAYS_SECONDS = (0.05, 0.15)
+
+
+async def _retry_job_write[T](write: Callable[[], T]) -> T:
+    """Retry a conditional SQLite write, never the provider call that preceded it."""
+    for delay in _SQLITE_RETRY_DELAYS_SECONDS:
+        try:
+            return write()
+        except sqlite3.OperationalError as exc:
+            primary_code = getattr(exc, "sqlite_errorcode", 0) & 0xFF
+            if primary_code not in {sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED}:
+                raise
+            await asyncio.sleep(delay)
+    return write()
 
 
 class SessionQueue:
@@ -16,9 +33,9 @@ class SessionQueue:
 
     def __init__(self, maxsize: int):
         self.maxsize = maxsize
-        self.pending: deque[tuple[int, tuple[int, int]]] = deque()
-        self.active: dict[int, tuple[int, int]] = {}
-        self.busy: set[tuple[int, int]] = set()
+        self.pending: deque[tuple[int, ConversationKey]] = deque()
+        self.active: dict[int, ConversationKey] = {}
+        self.busy: set[ConversationKey] = set()
         self.changed = asyncio.Event()
         self.drained = asyncio.Event()
         self.drained.set()
@@ -32,7 +49,7 @@ class SessionQueue:
     def full(self) -> bool:
         return self.qsize() >= self.maxsize
 
-    def put_nowait(self, job_id: int, session: tuple[int, int]) -> None:
+    def put_nowait(self, job_id: int, session: ConversationKey) -> None:
         if self.full():
             raise asyncio.QueueFull
         self.pending.append((job_id, session))
@@ -54,16 +71,18 @@ class SessionQueue:
     def task_done(self, job_id: int) -> None:
         self.busy.remove(self.active.pop(job_id))
         self.changed.set()
-        if not self.pending and not self.active:
-            self.drained.set()
+        self._mark_drained_if_idle()
 
     def remove_pending(self, job_id: int) -> None:
         for entry in self.pending:
             if entry[0] == job_id:
                 self.pending.remove(entry)
-                if not self.pending and not self.active:
-                    self.drained.set()
-                break
+                self._mark_drained_if_idle()
+                return
+
+    def _mark_drained_if_idle(self) -> None:
+        if not self.pending and not self.active:
+            self.drained.set()
 
     async def join(self) -> None:
         await self.drained.wait()
@@ -126,58 +145,57 @@ class Jobs:
             job_id = await self.queue.get()
             try:
                 job = await self.claim(job_id)
-                if job is None:
-                    continue
-                task = asyncio.create_task(self.execute(job))
-                self.running[job_id] = task
-                try:
-                    await task
-                except asyncio.CancelledError:
-                    worker = asyncio.current_task()
-                    if worker is not None and worker.cancelling():
-                        raise
-                finally:
-                    self.running.pop(job_id, None)
+                if job is not None:
+                    await self._run_claimed_job(job)
             except sqlite3.Error as exc:
-                logger.error(
-                    "job.storage_failed", extra={"job_id": job_id, "error_type": type(exc).__name__}
-                )
-                try:
-                    self.store.finish(
-                        job_id, "interrupted", f"Задачу {job_id} перервано через помилку сховища."
-                    )
-                except sqlite3.Error:
-                    # A subsequent startup recovery can terminate still-pending durable rows.
-                    logger.error("job.storage_recovery_failed", extra={"job_id": job_id})
+                self._interrupt_after_storage_failure(job_id, exc)
             finally:
                 self.queue.task_done(job_id)
 
-    async def claim(self, job_id: int) -> dict | None:
-        for delay in (0.05, 0.15, None):
-            try:
-                return self.store.begin_job(job_id)
-            except sqlite3.OperationalError as exc:
-                code = getattr(exc, "sqlite_errorcode", 0)
-                if delay is None or (code & 0xFF) not in {
-                    sqlite3.SQLITE_BUSY,
-                    sqlite3.SQLITE_LOCKED,
-                }:
-                    raise
-                await asyncio.sleep(delay)
-        return None
+    async def _run_claimed_job(self, job: JobRow) -> None:
+        job_id = job["id"]
+        task = asyncio.create_task(self.execute(job))
+        self.running[job_id] = task
+        try:
+            await task
+        except asyncio.CancelledError:
+            # User cancellation applies to the job; shutdown cancellation applies to the worker.
+            worker = asyncio.current_task()
+            if worker is not None and worker.cancelling():
+                raise
+        finally:
+            self.running.pop(job_id, None)
 
-    async def execute(self, job: dict) -> None:
+    def _interrupt_after_storage_failure(self, job_id: int, error: sqlite3.Error) -> None:
+        logger.error(
+            "job.storage_failed", extra={"job_id": job_id, "error_type": type(error).__name__}
+        )
+        try:
+            self.store.finish(
+                job_id, "interrupted", f"Задачу {job_id} перервано через помилку сховища."
+            )
+        except sqlite3.Error:
+            # Startup recovery can still close an unfinished durable row.
+            logger.error("job.storage_recovery_failed", extra={"job_id": job_id})
+
+    async def claim(self, job_id: int) -> JobRow | None:
+        return await _retry_job_write(lambda: self.store.begin_job(job_id))
+
+    async def execute(self, job: JobRow) -> None:
+        try:
+            await self._run_and_record_result(job)
+        except asyncio.CancelledError:
+            job_id = job["id"]
+            if self.store.job(job_id)["status"] != "cancelled":
+                self.store.finish(job_id, "interrupted", f"Задачу {job_id} перервано.")
+            raise
+
+    async def _run_and_record_result(self, job: JobRow) -> None:
         job_id = job["id"]
         extra = {"job_id": job_id, "user_id": job["user_id"], "chat_id": job["chat_id"]}
         logger.info("job.started", extra=extra)
         try:
             result = await self.runtime.run(job["user_id"], job["chat_id"], job_id, job["text"])
-            if self.store.finish(job_id, "done", result):
-                logger.info("job.done", extra=extra)
-        except asyncio.CancelledError:
-            if self.store.job(job_id)["status"] != "cancelled":
-                self.store.finish(job_id, "interrupted", f"Задачу {job_id} перервано.")
-            raise
         except (BotError, TimeoutError) as exc:
             message = str(exc) if isinstance(exc, BotError) else "Перевищено час виконання задачі."
             self.store.finish(job_id, "failed", message)
@@ -191,6 +209,11 @@ class Jobs:
                 "Помилка моделі або інструмента. Перевірте Ollama, пам’ять та /model; "
                 "дії з побічними ефектами автоматично не повторюються.",
             )
+
+        else:
+            # Persisting the result is separate from running the provider: retry only the write.
+            if await _retry_job_write(lambda: self.store.finish(job_id, "done", result)):
+                logger.info("job.done", extra=extra)
 
     async def shutdown(self) -> None:
         self.accepting = False

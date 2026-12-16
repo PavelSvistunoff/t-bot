@@ -6,7 +6,17 @@ import time
 from collections.abc import Iterator
 from contextlib import closing, contextmanager
 from pathlib import Path
-from typing import Any
+from typing import Any, TypedDict, cast
+
+
+class JobRow(TypedDict):
+    id: int
+    user_id: int
+    chat_id: int
+    text: str
+    status: str
+    result: str | None
+    created: float
 
 
 class Store:
@@ -111,11 +121,11 @@ class Store:
             )
         return True
 
-    def job(self, job_id: int) -> dict:
+    def job(self, job_id: int) -> JobRow:
         row = self.connection.execute("SELECT * FROM jobs WHERE id=?", (job_id,)).fetchone()
         if row is None:
             raise KeyError(job_id)
-        return dict(row)
+        return cast(JobRow, dict(row))
 
     def jobs(self, user_id: int, chat_id: int) -> list[dict]:
         rows = self.connection.execute(
@@ -135,7 +145,7 @@ class Store:
             is not None
         )
 
-    def begin_job(self, job_id: int) -> dict | None:
+    def begin_job(self, job_id: int) -> JobRow | None:
         """Claim one queued job and add its start notice in the same transaction."""
         with self.transaction() as db:
             row = db.execute(
@@ -148,7 +158,7 @@ class Store:
                 "INSERT INTO outbox(chat_id,text) VALUES (?,?)",
                 (row["chat_id"], f"Виконую задачу {job_id}…"),
             )
-            return dict(row)
+            return cast(JobRow, dict(row))
 
     def finish(self, job_id: int, status: str, result: str) -> bool:
         with self.transaction() as db:
