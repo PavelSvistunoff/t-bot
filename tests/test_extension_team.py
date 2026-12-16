@@ -532,3 +532,113 @@ async def test_fresh_implementation_after_executed_qa_failure(
     assert len(developers) == (2 if should_retry else 1)
     assert sum(event["stage"] == "Recovery" for event in report["events"]) == int(should_retry)
     assert not extensions.records()
+
+
+@pytest.mark.parametrize(
+    ("execution", "expected_tail"),
+    [
+        ({"passed": True, "tests_run": 3}, ["execute", "triage", "review"]),
+        ({"passed": False, "tests_run": 3}, ["execute", "triage"]),
+        ({"passed": False, "target": "qa"}, ["execute"]),
+    ],
+    ids=["await-review", "failed-tests-cannot-approve", "invalid-test-suite-skips-triage"],
+)
+async def test_team_gates_review_and_approval_on_test_execution(
+    components, settings, monkeypatch, execution, expected_tail
+):
+    _, extensions, _, _ = components
+    team = extensions.team
+    settings.extension_team_max_rounds = 1
+    research(team, monkeypatch)
+    stages = []
+
+    async def ask(role, model, context, schema):
+        fields = schema["properties"]
+        if role == "Developer":
+            return artifact()
+        if role == "QA":
+            if "tests" in fields:
+                return {"tests": TESTS, "notes": "Independent tests"}
+            stages.append("triage")
+            assert json.JSONDecoder().raw_decode(context)[0]["test_results"] == execution
+            return {"decision": "approve", "findings": []}
+        if role == "Reviewer":
+            stages.append("review")
+            return {"decision": "approve", "findings": []}
+        if "queries" in fields:
+            return {"queries": ["Python docs"]}
+        return spec()
+
+    async def execute(candidate, tests):
+        stages.append("execute")
+        assert tests == TESTS
+        return execution
+
+    async def run_team():
+        return await team.run(
+            request="Double",
+            extension_id="doubler",
+            user_id=1,
+            model="fake",
+            developer_context="Implement",
+            developer_schema={"properties": {}},
+            validate=AsyncMock(side_effect=lambda candidate: candidate),
+            execute_tests=execute,
+        )
+
+    monkeypatch.setattr(team.roles, "ask", ask)
+    if execution["passed"]:
+        result = await run_team()
+        report = team.report(result["team_run_id"], 1)
+        assert report["status"] == "approved"
+    else:
+        with pytest.raises(TeamFailure) as failure:
+            await run_team()
+        report = failure.value.report
+        assert report["status"] == "failed"
+
+    assert stages == expected_tail
+    assert any(event["stage"] == "QAExecution" for event in report["events"])
+    assert not extensions.records()  # Approval is not activation.
+
+
+@pytest.mark.parametrize("interrupted", [False, True], ids=["install-error", "cancelled"])
+async def test_activation_records_failure_on_the_approved_build(
+    components, monkeypatch, interrupted
+):
+    _, extensions, _, _ = components
+    build_id = "a" * 32
+    candidate = artifact()
+    await extensions.team.save(
+        {
+            "id": build_id,
+            "extension_id": "doubler",
+            "user_id": 1,
+            "status": "approved",
+            "stage": "completed",
+            "candidate": candidate,
+        }
+    )
+    monkeypatch.setattr(
+        extensions.team,
+        "run",
+        AsyncMock(return_value={"team_run_id": build_id, "candidate": candidate, "tests": TESTS}),
+    )
+    error = asyncio.CancelledError() if interrupted else BotError("Could not install")
+    install = AsyncMock(side_effect=error)
+    monkeypatch.setattr(extensions, "install", install)
+    progress = []
+
+    with pytest.raises(asyncio.CancelledError if interrupted else TeamFailure):
+        await extensions.create(
+            "Double", "tool", "doubler", "root", "", 1, progress=progress.append
+        )
+
+    report = extensions.team.report(build_id, 1)
+    assert report["status"] == ("cancelled" if interrupted else "failed")
+    assert report["stage"] == "activation"
+    assert report["candidate"] == candidate
+    assert [record["id"] for record in extensions.team.reports(1)] == [build_id]
+    assert progress[-1].phase == "activation" and progress[-1].status == report["status"]
+    assert not extensions.records()
+    install.assert_awaited_once()

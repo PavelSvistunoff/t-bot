@@ -388,16 +388,7 @@ class Extensions:
                 DevelopmentEvent("preparation", "running"),
             )
             base = base.model_copy(update={"dependencies": pins})
-        producer = self.get(input_from) if input_from else None
-        if producer is None:
-            for record in self.records():
-                if (
-                    record.manifest.kind == "tool" and record.manifest.id != extension_id
-                ) and re.search(r"\b" + re.escape(record.manifest.id) + r"\b", request):
-                    producer = record
-                    break
-        if producer is not None and producer.manifest.kind != "tool":
-            raise BotError("input_from має посилатися на інструмент, який повертає дані.")
+        producer = self._resolve_input_producer(request, extension_id, input_from)
         input_contract = None
         sample = None
         if producer is not None:
@@ -571,27 +562,6 @@ class Extensions:
                         validated["smoke_result"]["image_checks"] = checks
             return validated
 
-        async def execute_tests(generated: dict, tests: str) -> dict:
-            candidate = Manifest.model_validate(generated["manifest"])
-            try:
-                if len(tests.encode()) > 32000:
-                    raise BotError("QA-тести перевищують 32000 байтів.")
-                try:
-                    ast.parse(tests)
-                except SyntaxError as exc:
-                    return {
-                        "passed": False,
-                        "target": "qa",
-                        "feedback": f"Некоректний Python tests.py: {exc.msg}, рядок {exc.lineno}",
-                    }
-                with tempfile.TemporaryDirectory(prefix="team-qa-") as temporary:
-                    directory = Path(temporary)
-                    (directory / "extension.py").write_text(generated["source"])
-                    (directory / "tests.py").write_text(tests)
-                    return await self.sandbox.execute(directory, candidate.model_dump(), "test", {})
-            except (BotError, ValueError, OSError) as exc:
-                return {"passed": False, "target": "qa", "feedback": str(exc)[-4000:]}
-
         reporter.emit(DevelopmentEvent("preparation", "completed"))
         build = await self.team.run(
             request=request,
@@ -601,46 +571,13 @@ class Extensions:
             developer_context=prompt,
             developer_schema=schema,
             validate=validate_candidate,
-            execute_tests=execute_tests,
+            execute_tests=self._execute_candidate_tests,
             reference_values=reference_values,
             progress=progress,
         )
         generated = build["candidate"]
         candidate = Manifest.model_validate(generated["manifest"])
-        reporter.emit(DevelopmentEvent("activation", "started", build["team_run_id"]))
-        try:
-            record = await reporter.wait(
-                self.install(candidate, generated["source"], user_id, tests=build["tests"]),
-                DevelopmentEvent("activation", "running", build["team_run_id"]),
-            )
-        except asyncio.CancelledError:
-            report = self.team.report(build["team_run_id"], user_id)
-            report.update(status="cancelled", stage="activation", error="Активацію скасовано.")
-            await self.team.save(report)
-            reporter.emit(DevelopmentEvent("activation", "cancelled", build["team_run_id"]))
-            raise
-        except (BotError, ValueError, OSError) as exc:
-            report = self.team.report(build["team_run_id"], user_id)
-            report.update(status="failed", stage="activation", error=str(exc)[-2000:])
-            await self.team.save(report)
-            reporter.emit(DevelopmentEvent("activation", "failed", build["team_run_id"]))
-            raise TeamFailure(report) from exc
-        report = self.team.report(build["team_run_id"], user_id)
-        report.update(
-            status="active",
-            stage="completed",
-            version=record.manifest.version,
-            candidate={**generated, "manifest": record.manifest.model_dump()},
-        )
-        await self.team.save(report)
-        reporter.emit(
-            DevelopmentEvent(
-                "activation",
-                "completed",
-                build["team_run_id"],
-                detail=f"Активовано версію {record.manifest.version}.",
-            )
-        )
+        record = await self._activate_build(build, candidate, user_id, reporter)
         return {
             "status": "active",
             "manifest": record.manifest.model_dump(),
@@ -661,3 +598,83 @@ class Extensions:
             if producer is not None and input_contract is not None
             else None,
         }
+
+    def _resolve_input_producer(
+        self, request: str, extension_id: str, input_from: str
+    ) -> ExtensionRecord | None:
+        """Find an explicitly selected tool or the first active, named tool in the request."""
+        producer = self.get(input_from) if input_from else None
+        if producer is None:
+            for record in self.records():
+                if (
+                    record.manifest.kind == "tool" and record.manifest.id != extension_id
+                ) and re.search(r"\b" + re.escape(record.manifest.id) + r"\b", request):
+                    producer = record
+                    break
+        if producer is not None and producer.manifest.kind != "tool":
+            raise BotError("input_from має посилатися на інструмент, який повертає дані.")
+        return producer
+
+    async def _execute_candidate_tests(self, generated: dict, tests: str) -> dict:
+        """Execute the suite against a separate copy in the QA sandbox."""
+        candidate = Manifest.model_validate(generated["manifest"])
+        try:
+            if len(tests.encode()) > 32000:
+                raise BotError("QA-тести перевищують 32000 байтів.")
+            try:
+                ast.parse(tests)
+            except SyntaxError as exc:
+                return {
+                    "passed": False,
+                    "target": "qa",
+                    "feedback": f"Некоректний Python tests.py: {exc.msg}, рядок {exc.lineno}",
+                }
+            with tempfile.TemporaryDirectory(prefix="team-qa-") as temporary:
+                directory = Path(temporary)
+                (directory / "extension.py").write_text(generated["source"])
+                (directory / "tests.py").write_text(tests)
+                return await self.sandbox.execute(directory, candidate.model_dump(), "test", {})
+        except (BotError, ValueError, OSError) as exc:
+            return {"passed": False, "target": "qa", "feedback": str(exc)[-4000:]}
+
+    async def _activate_build(
+        self, build: dict, candidate: Manifest, user_id: int, reporter: ProgressReporter
+    ) -> ExtensionRecord:
+        """Install the approved candidate and record the outcome on the same build."""
+        build_id = build["team_run_id"]
+        generated = build["candidate"]
+        reporter.emit(DevelopmentEvent("activation", "started", build_id))
+        try:
+            record = await reporter.wait(
+                self.install(candidate, generated["source"], user_id, tests=build["tests"]),
+                DevelopmentEvent("activation", "running", build_id),
+            )
+        except asyncio.CancelledError:
+            report = self.team.report(build_id, user_id)
+            report.update(status="cancelled", stage="activation", error="Активацію скасовано.")
+            await self.team.save(report)
+            reporter.emit(DevelopmentEvent("activation", "cancelled", build_id))
+            raise
+        except (BotError, ValueError, OSError) as exc:
+            report = self.team.report(build_id, user_id)
+            report.update(status="failed", stage="activation", error=str(exc)[-2000:])
+            await self.team.save(report)
+            reporter.emit(DevelopmentEvent("activation", "failed", build_id))
+            raise TeamFailure(report) from exc
+        report = self.team.report(build_id, user_id)
+        report.update(
+            status="active",
+            stage="completed",
+            version=record.manifest.version,
+            candidate={**generated, "manifest": record.manifest.model_dump()},
+        )
+        await self.team.save(report)
+        reporter.emit(
+            DevelopmentEvent(
+                "activation",
+                "completed",
+                build_id,
+                detail=f"Активовано версію {record.manifest.version}.",
+            )
+        )
+        return record

@@ -1,0 +1,184 @@
+import asyncio
+from collections.abc import Awaitable, Callable
+
+from t_bot.config import Settings
+from t_bot.development_progress import DevelopmentEvent, ProgressReporter
+from t_bot.errors import BotError
+from t_bot.team_agents import RoleAgents
+from t_bot.team_evidence import EvidenceError
+
+
+def _decision_detail(result: dict) -> str:
+    if "decision" in result:
+        return {
+            "approve": "Схвалено.",
+            "developer": "Потрібні правки Developer.",
+            "qa": "Потрібні правки QA.",
+            "pm": "Потрібне уточнення ТЗ від PM.",
+        }.get(result["decision"], "")
+    if "action" in result:
+        return "Наступна дія: " + result["action"] + "."
+    return ""
+
+
+class RunJournal:
+    """Report writes that must happen before starting or after finishing a role call."""
+
+    def __init__(
+        self,
+        report: dict,
+        reporter: ProgressReporter,
+        save: Callable[[dict], Awaitable[None]],
+    ):
+        self._report = report
+        self.reporter = reporter
+        self._save = save
+
+    @property
+    def build_id(self) -> str:
+        return self._report["id"]
+
+    @property
+    def progress(self) -> dict | None:
+        return self._report.get("progress")
+
+    async def reserve_role_call(self, role: str, max_calls: int) -> None:
+        if self._report["calls"] >= max_calls:
+            raise BotError("Вичерпано бюджет викликів команди.")
+        self._report["calls"] += 1
+        self._report["stage"] = role
+        await self._save(self._report)
+
+    async def record(self, stage: str, data: dict) -> None:
+        self._report["stage"] = stage
+        self._report["events"].append({"stage": stage, "data": data})
+        await self._save(self._report)
+
+
+class RoleRunner:
+    """Run one role with the team's call budget, timeout and fallback policy."""
+
+    def __init__(
+        self, roles: RoleAgents, settings: Settings, default_model: str, journal: RunJournal
+    ):
+        self.roles = roles
+        self.settings = settings
+        self.default_model = default_model
+        self.journal = journal
+
+    def _model_candidates(self, primary: str) -> list[str]:
+        return list(
+            dict.fromkeys(
+                [
+                    primary,
+                    *self.settings.extension_team_fallback_models,
+                    *([self.default_model] if primary != self.default_model else []),
+                ]
+            )
+        )
+
+    async def _discover_alternatives(self) -> list[str]:
+        try:
+            available = await self.roles.ollama.models()
+        except BotError:
+            return []  # Discovery failure does not prevent retrying the primary model.
+        alternatives = [
+            name for name in available if name != self.default_model and "embedding" not in name
+        ]
+        return sorted(alternatives, key=lambda name: ("coder" not in name.casefold(), name))
+
+    async def reviewer_repair_model(self) -> str:
+        for name in self.settings.extension_team_fallback_models:
+            if name != self.default_model:
+                return name
+        alternatives = await self._discover_alternatives()
+        return alternatives[0] if alternatives else self.default_model
+
+    async def ask(
+        self,
+        role: str,
+        context: str,
+        schema: dict,
+        phase: str,
+        check: Callable[[dict], Awaitable[None]] | None = None,
+        preferred_model: str | None = None,
+    ) -> dict:
+        errors: list[str] = []
+        failure_counts: dict[str, int] = {}
+        attempts = (
+            min(self.settings.extension_team_stage_attempts, 3)
+            if role == "Supervisor"
+            else self.settings.extension_team_stage_attempts
+        )
+        primary = preferred_model or self.default_model
+        models = self._model_candidates(primary)
+        for attempt in range(attempts):
+            selected = models[min(attempt, len(models) - 1)]
+            await self.journal.reserve_role_call(role, self.settings.extension_team_max_calls)
+            event = DevelopmentEvent(
+                phase,
+                "started",
+                self.journal.build_id,
+                selected,
+                attempt + 1,
+                attempts,
+            )
+            self.journal.reporter.emit(event)
+            try:
+                async with asyncio.timeout(self.settings.model_timeout_seconds):
+                    retry_feedback = (
+                        "\nPREVIOUS ATTEMPT FAILED; FIX THIS ERROR:\n" + errors[-1]
+                        if errors
+                        else ""
+                    )
+                    result = await self.journal.reporter.wait(
+                        self.roles.ask(role, selected, context + retry_feedback, schema), event
+                    )
+                await self.journal.record(role, {"model": selected, "output": result})
+                if check is not None:
+                    await check(result)
+                self.journal.reporter.emit(
+                    DevelopmentEvent(
+                        phase, "completed", self.journal.build_id, detail=_decision_detail(result)
+                    )
+                )
+                return result
+            except (BotError, ValueError, TimeoutError) as exc:
+                self.journal.reporter.emit(
+                    DevelopmentEvent(
+                        phase,
+                        "failed",
+                        self.journal.build_id,
+                        selected,
+                        attempt + 1,
+                        attempts,
+                        "Причину збережено у звіті конвеєра.",
+                    )
+                )
+                errors.append(str(exc)[:1000] or type(exc).__name__)
+                await self.journal.record(
+                    role,
+                    {
+                        "attempt": attempt + 1,
+                        "error": errors[-1],
+                        "response": getattr(exc, "response", ""),
+                    },
+                )
+                failure_key = exc.failure_kind if isinstance(exc, EvidenceError) else errors[-1]
+                failure_counts[failure_key] = failure_counts.get(failure_key, 0) + 1
+                if check is not None and failure_counts[failure_key] >= 3:
+                    await self.journal.record(
+                        "RoleStagnation",
+                        {
+                            "role": role,
+                            "failure_kind": failure_key,
+                            "attempts": attempt + 1,
+                        },
+                    )
+                    raise BotError(
+                        f"{role}: зациклення перевірки доказів; три повторні відмови "
+                        f"({failure_key}). Поточні артефакти та звіт збережено."
+                    ) from exc
+                if len(models) == 1 and attempt + 1 < attempts:
+                    models.extend(await self._discover_alternatives())
+        raise BotError(f"{role}: усі спроби завершилися помилкою. {errors[-1]}")
