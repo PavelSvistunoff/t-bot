@@ -1,3 +1,4 @@
+import asyncio
 from unittest.mock import AsyncMock
 
 import pytest
@@ -98,3 +99,22 @@ async def test_standard_library_modules_never_reach_pip(components, monkeypatch,
         dependencies=["math", "math==3.12.0"],
     )
     assert manifest.dependencies == []
+
+
+async def test_resolver_handles_a_json_report_with_the_wrong_root_type(components, monkeypatch):
+    from pathlib import Path
+
+    _, _, sandbox, _ = components
+    commands = []
+
+    async def run(command, **kwargs):
+        commands.append(command)
+        report = Path(command[command.index("--report") + 1])
+        await asyncio.to_thread(report.write_text, "[]")
+        return b""
+
+    monkeypatch.setattr("t_bot.sandbox.bounded_process", run)
+    with pytest.raises(BotError, match="коректний звіт pip"):
+        await sandbox.prepare_dependencies(["matplotlib"])
+    assert len(commands) == 1 and "--dry-run" in commands[0]
+    assert not list(sandbox.dependencies_dir.iterdir())

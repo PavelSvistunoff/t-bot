@@ -530,3 +530,22 @@ async def test_analyst_preserves_goal_during_citation_repair(components, monkeyp
     report = extensions.team.report(result["team_run_id"], 1)
     assert report["final_spec"]["objective"] == spec()["objective"]
     assert any("початкова мета" in event["data"].get("error", "") for event in report["events"])
+
+
+def test_reviewer_repair_prompt_only_receives_code_review_evidence():
+    from t_bot.team_review import _reviewer_repair_context
+
+    context = {"implementation": {"source": "def invoke(payload): ..."}}
+    evidence = [
+        {"pointer": "/implementation/source", "quote": "invoke"},
+        {"pointer": "/spec/objective", "quote": "Process data"},
+        {"pointer": "/test_results/failures/0", "quote": "QA failure"},
+        {"pointer": "/qa_triage/findings/0", "quote": "Test detail"},
+    ]
+    repair = _reviewer_repair_context(context, evidence)
+
+    assert repair["supervisor_feedback"] == {
+        "action": "reviewer",
+        "code_evidence": evidence[:2],
+    }
+    assert set(context) == {"implementation"}

@@ -88,3 +88,30 @@ class TaskProgress:
         if not self.outcomes:
             raise BotError(text)
         return text
+
+
+@dataclass
+class TurnResponse:
+    """Accumulate a visible answer separately from factual tool outcomes."""
+
+    progress: TaskProgress = field(default_factory=TaskProgress)
+    final_parts: list[str] = field(default_factory=list)
+
+    def observe(self, event: Event) -> None:
+        self.progress.observe(event)
+        if not event.is_final_response() or not event.content:
+            return
+        parts = [
+            part.text
+            for part in event.content.parts or []
+            if part.text and part.text.strip() and not part.thought
+        ]
+        if parts:
+            self.final_parts = parts
+
+    def render(self) -> str:
+        if self.progress.team_result is not None:
+            return self.progress.team_summary()
+        if self.final_parts:
+            return "\n".join(self.final_parts)
+        return self.progress.missing_answer()

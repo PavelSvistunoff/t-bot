@@ -146,3 +146,59 @@ async def test_task_deadline_includes_preflight_model_check(components, settings
     monkeypatch.setattr(runtime.ollama, "require_model", unavailable)
     with pytest.raises(TimeoutError):
         await asyncio.wait_for(runtime.run(1, 5, 31, "hello"), timeout=1.5)
+
+
+def test_turn_response_keeps_last_visible_final_text_only():
+    from t_bot.task_progress import TurnResponse
+
+    turn = TurnResponse()
+    turn.observe(Event(author="root", content=types.Content(parts=[types.Part(text="first")])))
+    turn.observe(
+        Event(
+            author="root",
+            content=types.Content(
+                parts=[
+                    types.Part(text="invisible", thought=True),
+                    types.Part(text=" "),
+                    types.Part(text="last"),
+                    types.Part(text="paragraph"),
+                ]
+            ),
+        )
+    )
+    turn.observe(
+        Event(
+            author="root", content=types.Content(parts=[types.Part(text="partial")]), partial=True
+        )
+    )
+    turn.observe(
+        Event(
+            author="root",
+            content=types.Content(parts=[types.Part(text="more thoughts", thought=True)]),
+        )
+    )
+
+    assert turn.render() == "last\nparagraph"
+
+
+async def test_runtime_reuses_session_until_generation_changes(components, store, monkeypatch):
+    runtime, _, _, _ = components
+    monkeypatch.setattr(runtime.ollama, "require_model", AsyncMock())
+    session_ids = []
+
+    class FakeRunner:
+        def __init__(self, **kwargs):
+            pass
+
+        async def run_async(self, **kwargs):
+            session_ids.append(kwargs["session_id"])
+            yield Event(author="root", content=types.Content(parts=[types.Part(text="answer")]))
+
+    monkeypatch.setattr("t_bot.runtime.Runner", FakeRunner)
+    await runtime.run(1, 5, 101, "first")
+    await runtime.run(1, 5, 102, "same conversation")
+    store.set("session_generation:1:5", 1)
+    await runtime.run(1, 5, 103, "new session")
+    await runtime.run(1, 6, 104, "other chat")
+
+    assert session_ids == ["u1_c5_g0", "u1_c5_g0", "u1_c5_g1", "u1_c6_g0"]
