@@ -9,7 +9,7 @@ import jsonschema
 
 from t_bot.arithmetic_checks import check_addition_precision
 from t_bot.candidate_validation import verify_explicit_execution_restrictions, verify_smoke_result
-from t_bot.errors import BotError
+from t_bot.errors import BotError, ManifestValidationError
 from t_bot.expression_checks import check_expression_conformance
 from t_bot.extension_generation import GenerationContract
 from t_bot.image_quality import IMAGE_SUFFIXES, image_contract, random_image_request
@@ -74,7 +74,10 @@ class ExtensionValidation:
         # Keep the persisted proposal consistent with the caller-owned values we actually test.
         if contract.overrides:
             generated["manifest"].update(contract.overrides)
-        candidate = contract.validate_manifest(generated["manifest"])
+        try:
+            candidate = contract.validate_manifest(generated["manifest"])
+        except (BotError, ValueError) as exc:
+            raise ManifestValidationError(str(exc)) from exc
         with tempfile.TemporaryDirectory(prefix="team-validate-") as temporary:
             directory = await asyncio.to_thread(Path(temporary).resolve)
             workspace = directory / "workspace"

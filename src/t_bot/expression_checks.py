@@ -220,20 +220,33 @@ async def check_expression_conformance(
     input_name, numeric, error = fields
     results = []
     for probe in probes:
-        result = await sandbox.execute(
-            None,
-            manifest,
-            "invoke",
-            {input_name: probe.expression},
-            verified_source=source.encode(),
-            validation_workspace=workspace,
-            offline=True,
+        expected = probe.expected if probe.expected is not None else "descriptive error"
+        diagnostic = (
+            f"Незалежна перевірка ({probe.feature}): {probe.expression!r}; очікується {expected}."
         )
-        if not _matches(result, probe, numeric, error):
-            expected = probe.expected if probe.expected is not None else "descriptive error"
+        hint = (
+            " Python bool is a subclass of int; reject bool explicitly before conversion "
+            "and return only the approved error shape."
+            if probe.expression == "True" and probe.expected is None
+            else ""
+        )
+        try:
+            result = await sandbox.execute(
+                None,
+                manifest,
+                "invoke",
+                {input_name: probe.expression},
+                verified_source=source.encode(),
+                validation_workspace=workspace,
+                offline=True,
+            )
+        except BotError as exc:
             raise BotError(
-                f"Незалежна перевірка ({probe.feature}): {probe.expression!r}; "
-                f"очікується {expected}, отримано {str(result)[:300]}. "
+                f"{diagnostic} Ізольований виклик не пройшов: {str(exc)[-700:]}{hint}"
+            ) from exc
+        if not _matches(result, probe, numeric, error):
+            raise BotError(
+                f"{diagnostic} Отримано {str(result)[:300]}.{hint} "
                 "Виправте реалізацію, не змінюйте погоджені вимоги."
             )
         results.append(

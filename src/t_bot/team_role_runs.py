@@ -3,6 +3,7 @@ import copy
 from collections.abc import Awaitable, Callable
 
 from t_bot.config import Settings
+from t_bot.developer_recovery import syntax_repair_context
 from t_bot.development_progress import DevelopmentEvent, ProgressReporter
 from t_bot.errors import BotError, QaRepairConflict
 from t_bot.team_agents import RoleAgents
@@ -20,6 +21,19 @@ def _decision_detail(result: dict) -> str:
     if "action" in result:
         return "Наступна дія: " + result["action"] + "."
     return ""
+
+
+def _retry_feedback(
+    errors: list[str], context: str, retry_context: Callable[[], str] | None, rejected_source: str
+) -> str:
+    if not errors:
+        return ""
+    feedback = "\nPREVIOUS ATTEMPT FAILED; FIX THIS ERROR:\n" + errors[-1]
+    if retry_context is not None:
+        feedback += retry_context()
+    if rejected_source and len(context) + len(feedback) + len(rejected_source) <= 120_000:
+        feedback += rejected_source
+    return feedback
 
 
 class RunJournal:
@@ -178,6 +192,7 @@ class RoleRunner:
         max_attempts: int | None = None,
     ) -> dict:
         errors: list[str] = []
+        rejected_source = ""
         failure_type: type[BotError] = BotError
         failure_counts: dict[str, int] = {}
         attempts = (
@@ -203,13 +218,9 @@ class RoleRunner:
             self.journal.reporter.emit(event)
             try:
                 async with asyncio.timeout(self.settings.model_timeout_seconds):
-                    retry_feedback = (
-                        "\nPREVIOUS ATTEMPT FAILED; FIX THIS ERROR:\n" + errors[-1]
-                        if errors
-                        else ""
+                    retry_feedback = _retry_feedback(
+                        errors, context, retry_context, rejected_source
                     )
-                    if errors and retry_context is not None:
-                        retry_feedback += retry_context()
                     result = await self.journal.reporter.wait(
                         self.roles.ask(role, selected, context + retry_feedback, schema), event
                     )
@@ -247,6 +258,11 @@ class RoleRunner:
                     )
                 )
                 errors.append(str(exc)[:1000] or type(exc).__name__)
+                if role == "Developer":
+                    rejected_source = (
+                        syntax_repair_context(getattr(exc, "response", ""), errors[-1])
+                        or rejected_source
+                    )
                 failure_type = QaRepairConflict if isinstance(exc, QaRepairConflict) else BotError
                 await self.journal.record(
                     role,

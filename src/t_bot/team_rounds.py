@@ -8,7 +8,7 @@ from t_bot.code_quality import QUALITY_RULES, review_signals
 from t_bot.config import Settings
 from t_bot.development_progress import DevelopmentEvent
 from t_bot.development_supervisor import DevelopmentSupervisor
-from t_bot.errors import BotError
+from t_bot.errors import BotError, ManifestValidationError
 from t_bot.image_quality import (
     image_contract,
     image_review_schema,
@@ -53,6 +53,7 @@ class DevelopmentRounds:
             state.candidate = await validate(proposal)
             check_candidate_contract(state.specification, state.candidate)
             state.last_valid_candidate = copy.deepcopy(state.candidate)
+            state.developer_recovery.clear_candidate()
             await journal.checkpoint(
                 last_valid_candidate=state.last_valid_candidate,
                 candidate=copy.deepcopy(state.candidate),
@@ -66,6 +67,11 @@ class DevelopmentRounds:
         except (BotError, ValueError, OSError) as exc:
             state.candidate = copy.deepcopy(state.last_valid_candidate)
             state.feedback = {"validation_error": str(exc)[-3000:]}
+            state.developer_recovery.remember(
+                proposal,
+                state.feedback["validation_error"],
+                patch_allowed=not isinstance(exc, (ContractMismatch, ManifestValidationError)),
+            )
             if isinstance(exc, ContractMismatch):
                 state.feedback["target"] = "developer"
             await journal.record(
@@ -320,13 +326,20 @@ class DevelopmentRounds:
         ordinary_rounds = self.settings.extension_team_max_rounds
         recovery_enabled = self.settings.extension_team_recovery_enabled
         qa_repairs = 0
+        developer_repairs = 0
         for number in range(1, ordinary_rounds + 1):
             qa_model = None
             if state.target == "qa":
                 qa_repairs += 1
                 qa_model = role_runner.qa_repair_model(qa_repairs)
+            developer_model = None
+            if state.target == "developer" and getattr(state, "developer_recovery", None):
+                if state.developer_recovery.rejected:
+                    developer_repairs += 1
+                    developer_model = role_runner.qa_repair_model(developer_repairs)
             yield RoundPlan(
                 number,
+                preferred_model=developer_model,
                 qa_model=qa_model,
                 qa_triage_model=role_runner.qa_repair_model(qa_repairs + 1),
             )

@@ -8,6 +8,7 @@ from typing import Protocol, TypedDict
 
 from t_bot.analyst_recovery import AnalystRecovery
 from t_bot.code_quality import coverage_schema, qa_criteria
+from t_bot.developer_recovery import DeveloperPatch, DeveloperRecovery
 from t_bot.errors import BotError, QaRepairConflict
 from t_bot.expression_checks import expression_coverage
 from t_bot.image_quality import image_contract
@@ -156,6 +157,7 @@ class RoundState:
     candidate: dict = field(default_factory=dict)
     last_valid_candidate: dict = field(default_factory=dict)
     tests: str = ""
+    developer_recovery: DeveloperRecovery = field(default_factory=DeveloperRecovery)
 
     @classmethod
     def from_specification_audit(cls, specification: dict, audit: dict) -> "RoundState":
@@ -174,12 +176,14 @@ class RoundState:
     def start_fresh_candidate(self) -> None:
         # Keep the failing QA suite and the last validated candidate for the report.
         self.candidate = {}
+        self.developer_recovery.clear_candidate()
         self.feedback = _fresh_implementation_feedback(self.feedback["execution"])
 
     def apply_specification_revision(self, specification: dict) -> None:
         self.specification = specification
         self.target = "developer"
         self.tests = ""
+        self.developer_recovery = DeveloperRecovery()
 
 
 @dataclass(frozen=True, slots=True)
@@ -689,17 +693,42 @@ class RoleStages:
         *,
         preferred_model: str | None,
     ) -> dict:
-        return await self._ask(
-            "Developer",
+        recovery = state.developer_recovery
+        context = (
             developer_context
             + "\n"
             + self._constraints.get("host_contract", "")
             + "\nFINAL TECHNICAL TASK:\n"
-            + json.dumps(state.specification)
+            + json.dumps(state.specification, ensure_ascii=False)
             + "\nREPOSITORY CLEAN CODE RULES:\n"
             + clean_code
             + "\nPREVIOUS SOURCE AND FEEDBACK:\n"
-            + json.dumps({"candidate": state.candidate, "feedback": state.feedback}),
+            + json.dumps(recovery.context(state.candidate, state.feedback), ensure_ascii=False)
+        )
+        if recovery.patch_allowed:
+            patch = DeveloperPatch(recovery.rejected)
+            # One bounded edit attempt; if the role cannot produce it, use ordinary
+            # generation with the rejected source and its diagnostics still attached.
+            try:
+                response = await self._ask(
+                    "Developer",
+                    context + patch.instructions(available_chars=max(0, 110_000 - len(context))),
+                    patch.schema(),
+                    "developer",
+                    preferred_model=preferred_model,
+                    max_attempts=1,
+                    check=patch.check,
+                )
+                # Injected role adapters may provide a complete candidate. Production
+                # RoleAgents validates the edit schema before this boundary.
+                if "source" in response and "manifest" in response:
+                    return response
+                return patch.apply(response)
+            except BotError as exc:
+                context += "\nTargeted edit failed; repair the same source: " + str(exc)[:500]
+        return await self._ask(
+            "Developer",
+            context,
             bind_tool_schema(developer_schema, state.specification),
             "developer",
             preferred_model=preferred_model,
