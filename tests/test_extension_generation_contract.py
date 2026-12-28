@@ -27,7 +27,7 @@ async def test_generation_schema_and_validation_share_caller_owned_fields(
     )
     monkeypatch.setattr(sandbox, "prepare_dependencies", AsyncMock(return_value=[]))
     smoke = AsyncMock(return_value={"count": 3})
-    monkeypatch.setattr(extensions, "validate_source", smoke)
+    monkeypatch.setattr(extensions.validation, "validate_source", smoke)
     accepted = {}
     approved_build_id = "a" * 32
 

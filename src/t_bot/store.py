@@ -130,13 +130,21 @@ class Store:
         with self.transaction() as db:
             db.execute("INSERT OR REPLACE INTO settings VALUES (?, ?)", (key, json.dumps(value)))
 
-    async def change_model(self, user_id: int, agent_id: str, model: str) -> None:
-        def commit() -> None:
-            with self.transaction():
-                self.set("model:" + agent_id, model)
-                self.audit(user_id, "model", f"{agent_id}:{model}")
+    async def write_transaction[T](self, operation: Callable[[sqlite3.Connection], T]) -> T:
+        """Retry a synchronous database operation only after rolling back the whole attempt."""
 
-        await self.retry_write(commit)
+        def commit() -> T:
+            with self.transaction() as db:
+                return operation(db)
+
+        return await self.retry_write(commit)
+
+    async def change_model(self, user_id: int, agent_id: str, model: str) -> None:
+        def commit(_: sqlite3.Connection) -> None:
+            self.set("model:" + agent_id, model)
+            self.audit(user_id, "model", f"{agent_id}:{model}")
+
+        await self.write_transaction(commit)
 
     async def audit_async(self, user_id: int, action: str, details: str) -> None:
         await self.retry_write(lambda: self.audit(user_id, action, details))

@@ -428,7 +428,7 @@ async def test_root_returns_team_result_without_second_model_call(components, mo
             "usage": "Double an integer",
         }
 
-    monkeypatch.setattr(runtime, "create_extension", create_extension)
+    monkeypatch.setattr(runtime.admin, "create_extension", create_extension)
     result = await runtime.run(1, 5, 7, "Create doubler")
     assert "Створено doubler v1" in result and "QA: 3" in result
     assert model.calls == 1

@@ -119,7 +119,7 @@ async def test_omitted_dependencies_allow_generation_but_empty_list_is_authorita
         return SimpleNamespace(manifest=candidate)
 
     monkeypatch.setattr(extensions, "install", install)
-    monkeypatch.setattr(extensions, "validate_source", AsyncMock(return_value={}))
+    monkeypatch.setattr(extensions.validation, "validate_source", AsyncMock(return_value={}))
 
     subprocess = sandbox.bounded_process
     installed = []

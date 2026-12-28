@@ -1,11 +1,11 @@
 """Versioned extension lifecycle. Only validated descriptions enter the ADK graph."""
 
-import ast
 import asyncio
 import hashlib
 import os
 import re
 import shutil
+import sqlite3
 import stat
 import tempfile
 from pathlib import Path
@@ -14,7 +14,7 @@ from uuid import uuid4
 import jsonschema
 from pydantic import BaseModel, Field
 
-from t_bot.candidate_validation import verify_smoke_result
+from t_bot.build_activation import BuildActivation
 from t_bot.config import Settings
 from t_bot.dependencies import validate_requests
 from t_bot.development_progress import DevelopmentEvent, ProgressCallback, ProgressReporter
@@ -23,10 +23,9 @@ from t_bot.extension_generation import AGENT_TEMPLATE as AGENT_TEMPLATE
 from t_bot.extension_generation import TOOL_TEMPLATE as TOOL_TEMPLATE
 from t_bot.extension_generation import GenerationContract
 from t_bot.extension_team import ExtensionTeam, TeamFailure
-from t_bot.image_quality import IMAGE_SUFFIXES, image_contract, random_image_request
+from t_bot.extension_validation import ExtensionValidation
 from t_bot.manifest import Manifest
 from t_bot.ollama import Ollama
-from t_bot.qa_expectations import math_expressions, math_semantics
 from t_bot.sandbox import Sandbox
 from t_bot.store import Store
 
@@ -49,6 +48,7 @@ class Extensions:
         self.settings = settings
         self.store = store
         self.sandbox = sandbox
+        self.validation = ExtensionValidation(sandbox)
         self.ollama = ollama
         self.lock = asyncio.Lock()
         self.team = ExtensionTeam(settings, ollama)
@@ -132,40 +132,6 @@ class Extensions:
             raise BotError("Код розширення змінився після перевірки. Створіть нову версію.")
         return source
 
-    async def validate_source(
-        self,
-        manifest: Manifest,
-        source: str,
-        directory: Path,
-        *,
-        validation_workspace: Path | None = None,
-    ) -> dict:
-        if len(source.encode()) > 64000:
-            raise BotError("Код розширення завеликий.")
-        try:
-            tree = ast.parse(source)
-            if not any(
-                isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef)
-                and node.name == manifest.entrypoint
-                for node in tree.body
-            ):
-                raise ValueError("Entrypoint must be a top-level function")
-            for schema in (manifest.input_schema, manifest.output_schema):
-                # Match jsonschema.validate (used by both host and worker) rather than
-                # applying the newest metaschema to a contract written in another draft.
-                jsonschema.validators.validator_for(schema).check_schema(schema)
-            (directory / "extension.py").write_text(source)
-            return await self.sandbox.execute(
-                directory,
-                manifest.model_dump(),
-                "validate",
-                {},
-                verified_source=source.encode(),
-                validation_workspace=validation_workspace,
-            )
-        except (SyntaxError, ValueError, jsonschema.SchemaError) as exc:
-            raise BotError(f"Некоректний контракт розширення: {str(exc)[:500]}") from exc
-
     async def install(
         self, manifest: Manifest, source: str, user_id: int, *, tests: str = ""
     ) -> ExtensionRecord:
@@ -181,7 +147,7 @@ class Extensions:
             target.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
             with tempfile.TemporaryDirectory(dir=target.parent, prefix="staging-") as temporary:
                 staging = Path(temporary)
-                result = await self.validate_source(manifest, source, staging)
+                result = await self.validation.validate_source(manifest, source, staging)
                 agent = AgentDescription.model_validate(result) if manifest.kind != "tool" else None
                 if agent and agent.name != manifest.id:
                     raise BotError("Ім’я агента не відповідає маніфесту.")
@@ -277,19 +243,18 @@ class Extensions:
             else:
                 raise BotError("Невідома операція з розширенням.")
 
-            def commit() -> None:
-                with self.store.transaction() as db:
-                    db.execute("UPDATE extensions SET active=0 WHERE id=?", (extension_id,))
-                    if action in {"enable", "rollback"}:
-                        db.execute(
-                            "UPDATE extensions SET active=1 WHERE id=? AND version=?",
-                            (extension_id, version),
-                        )
-                    elif action == "delete":
-                        db.execute("UPDATE extensions SET deleted=1 WHERE id=?", (extension_id,))
-                    self.store.audit(user_id, "extension." + action, extension_id)
+            def commit(db: sqlite3.Connection) -> None:
+                db.execute("UPDATE extensions SET active=0 WHERE id=?", (extension_id,))
+                if action in {"enable", "rollback"}:
+                    db.execute(
+                        "UPDATE extensions SET active=1 WHERE id=? AND version=?",
+                        (extension_id, version),
+                    )
+                elif action == "delete":
+                    db.execute("UPDATE extensions SET deleted=1 WHERE id=?", (extension_id,))
+                self.store.audit(user_id, "extension." + action, extension_id)
 
-            await self.store.retry_write(commit)
+            await self.store.write_transaction(commit)
             return f"{extension_id}: {action}; застосовується з наступного повідомлення."
 
     async def create(
@@ -392,10 +357,10 @@ class Extensions:
         )
 
         async def reference_values(generated: dict, _tests: str, spec: dict) -> dict:
-            return await self._candidate_reference_values(request, generated["manifest"], spec)
+            return await self.validation.reference_values(request, generated["manifest"], spec)
 
         async def validate_candidate(generated: dict) -> dict:
-            return await self._validate_generated_candidate(request, contract, generated)
+            return await self.validation.validate_candidate(request, contract, generated)
 
         prompt = contract.prompt(request, self.settings.allowed_dependencies)
         schema = contract.schema()
@@ -408,7 +373,7 @@ class Extensions:
             developer_context=prompt,
             developer_schema=schema,
             validate=validate_candidate,
-            execute_tests=self._execute_candidate_tests,
+            execute_tests=self.validation.execute_tests,
             reference_values=reference_values,
             progress=progress,
         )
@@ -429,75 +394,6 @@ class Extensions:
             "pipeline": contract.composition(candidate.id),
         }
 
-    async def _candidate_reference_values(self, request: str, manifest: dict, spec: dict) -> dict:
-        semantics = math_semantics(request, manifest)
-        oracle = {"semantics": semantics, "values": {}}
-        if semantics == "sympy":
-            expressions = math_expressions(spec, manifest.get("example", {}))
-            oracle = await self.sandbox.execute(
-                None, manifest, "reference", {"expressions": expressions}
-            )
-        oracle["image_contract"] = image_contract(request, spec)
-        return oracle
-
-    async def _validate_generated_candidate(
-        self, request: str, contract: GenerationContract, generated: dict
-    ) -> dict:
-        # Keep the persisted proposal consistent with the caller-owned values we actually test.
-        if contract.overrides:
-            generated["manifest"].update(contract.overrides)
-        candidate = contract.validate_manifest(generated["manifest"])
-        with tempfile.TemporaryDirectory(prefix="team-validate-") as temporary:
-            directory = await asyncio.to_thread(Path(temporary).resolve)
-            workspace = directory / "workspace"
-            source = generated["source"]
-            result = await self.validate_source(
-                candidate, source, directory, validation_workspace=workspace
-            )
-            manifest = candidate.model_dump()
-            validated = {"manifest": manifest, "source": source}
-            if candidate.kind == "tool":
-                oracle = await self._candidate_reference_values(request, manifest, {})
-                smoke_result = verify_smoke_result(request, manifest, result, oracle)
-                smoke_result.update(
-                    await self._image_smoke_checks(request, manifest, source, result, workspace)
-                )
-                validated["smoke_result"] = smoke_result
-            return validated
-
-    async def _image_smoke_checks(
-        self,
-        request: str,
-        manifest: dict,
-        source: str,
-        result: dict,
-        workspace: Path,
-    ) -> dict:
-        image_checks: dict = {}
-        path = next(
-            (result[key] for key in ("file_path", "image_path", "path") if key in result), None
-        )
-        valid_image_path = isinstance(path, str) and Path(path).suffix.casefold() in IMAGE_SUFFIXES
-        if valid_image_path:
-            metadata = await self.sandbox.execute(
-                None, manifest, "inspect_image", {"path": path}, validation_workspace=workspace
-            )
-            if not metadata["nonblank"]:
-                raise BotError("Зображення порожнє: потрібен намальований вміст, а не лише файл.")
-            image_checks["image"] = metadata
-        if not random_image_request(request):
-            return image_checks
-        if not valid_image_path:
-            raise BotError("Генератор має повертати шлях до зображення у FILESYSTEM_ROOT.")
-        with tempfile.TemporaryDirectory(prefix="team-images-") as temporary:
-            directory = Path(temporary)
-            (directory / "extension.py").write_text(source)
-            checks = await self.sandbox.execute(directory, manifest, "image_probe", {})
-        if not checks["passed"]:
-            raise BotError(checks["feedback"])
-        image_checks["image_checks"] = checks
-        return image_checks
-
     def _resolve_input_producer(
         self, request: str, extension_id: str, input_from: str
     ) -> ExtensionRecord | None:
@@ -514,86 +410,8 @@ class Extensions:
             raise BotError("input_from має посилатися на інструмент, який повертає дані.")
         return producer
 
-    async def _execute_candidate_tests(self, generated: dict, tests: str) -> dict:
-        """Execute the suite against a separate copy in the QA sandbox."""
-        candidate = Manifest.model_validate(generated["manifest"])
-        try:
-            if len(tests.encode()) > 32000:
-                raise BotError("QA-тести перевищують 32000 байтів.")
-            try:
-                ast.parse(tests)
-            except SyntaxError as exc:
-                return {
-                    "passed": False,
-                    "target": "qa",
-                    "feedback": f"Некоректний Python tests.py: {exc.msg}, рядок {exc.lineno}",
-                }
-            with tempfile.TemporaryDirectory(prefix="team-qa-") as temporary:
-                directory = Path(temporary)
-                (directory / "extension.py").write_text(generated["source"])
-                (directory / "tests.py").write_text(tests)
-                return await self.sandbox.execute(directory, candidate.model_dump(), "test", {})
-        except (BotError, ValueError, OSError) as exc:
-            return {"passed": False, "target": "qa", "feedback": str(exc)[-4000:]}
-
     async def _activate_build(
         self, build: dict, candidate: Manifest, user_id: int, reporter: ProgressReporter
     ) -> ExtensionRecord:
-        """Install the approved candidate and record the outcome on the same build."""
-        build_id = build["team_run_id"]
-        generated = build["candidate"]
-        reporter.emit(DevelopmentEvent("activation", "started", build_id))
-        try:
-            record = await reporter.wait(
-                self.install(candidate, generated["source"], user_id, tests=build["tests"]),
-                DevelopmentEvent("activation", "running", build_id),
-            )
-        except asyncio.CancelledError:
-            report = self.team.report(build_id, user_id)
-            digest = hashlib.sha256(generated["source"].encode()).hexdigest()
-            published = next(
-                (
-                    item
-                    for item in self.records()
-                    if item.manifest.id == candidate.id
-                    and item.manifest.version == candidate.version
-                    and item.digest == digest
-                ),
-                None,
-            )
-            if published is not None:
-                await self._record_activation(report, published, generated, reporter)
-            else:
-                report.update(status="cancelled", stage="activation", error="Активацію скасовано.")
-                await self.team.save(report)
-                reporter.emit(DevelopmentEvent("activation", "cancelled", build_id))
-            raise
-        except (BotError, ValueError, OSError) as exc:
-            report = self.team.report(build_id, user_id)
-            report.update(status="failed", stage="activation", error=str(exc)[-2000:])
-            await self.team.save(report)
-            reporter.emit(DevelopmentEvent("activation", "failed", build_id))
-            raise TeamFailure(report) from exc
-        report = self.team.report(build_id, user_id)
-        await self._record_activation(report, record, generated, reporter)
-        return record
-
-    async def _record_activation(
-        self, report: dict, record: ExtensionRecord, generated: dict, reporter: ProgressReporter
-    ) -> None:
-        build_id = report["id"]
-        report.update(
-            status="active",
-            stage="completed",
-            version=record.manifest.version,
-            candidate={**generated, "manifest": record.manifest.model_dump()},
-        )
-        await self.team.save(report)
-        reporter.emit(
-            DevelopmentEvent(
-                "activation",
-                "completed",
-                build_id,
-                detail=f"Активовано версію {record.manifest.version}.",
-            )
-        )
+        activation = BuildActivation(self, self.team.history)
+        return await activation.activate(build, candidate, user_id, reporter)

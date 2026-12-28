@@ -35,7 +35,7 @@ async def test_legacy_permissions_metadata_is_preserved(
         return SimpleNamespace(manifest=candidate)
 
     monkeypatch.setattr(extensions, "install", install)
-    monkeypatch.setattr(extensions, "validate_source", AsyncMock(return_value={}))
+    monkeypatch.setattr(extensions.validation, "validate_source", AsyncMock(return_value={}))
     result = await extensions.create(
         "Weather",
         "tool",

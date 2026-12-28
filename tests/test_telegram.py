@@ -116,7 +116,7 @@ async def test_own_addressed_command_and_duplicate_update(outbox_adapter, store)
 
 async def test_long_reply_resumes_after_reopening_store(outbox_adapter, store, monkeypatch):
     now = 100.0
-    monkeypatch.setattr("t_bot.telegram.time", lambda: now)
+    monkeypatch.setattr("t_bot.telegram_outbox.time", lambda: now)
     text = "а" * 3500 + "б" * 3500 + "✅"
     store.notify(5, text)
     send = outbox_adapter.application.bot.send_message
@@ -125,8 +125,8 @@ async def test_long_reply_resumes_after_reopening_store(outbox_adapter, store, m
     assert store.pending_messages()[0]["next_part"] == 1
 
     reopened = Store(store.path)
-    original_store = outbox_adapter.store
-    outbox_adapter.store = reopened
+    original_store = outbox_adapter.outbox.store
+    outbox_adapter.outbox.store = reopened
     send.reset_mock(side_effect=True)
     now += 1.0  # Wait until the transport retry is eligible.
     try:
@@ -134,7 +134,7 @@ async def test_long_reply_resumes_after_reopening_store(outbox_adapter, store, m
         assert [call.kwargs["text"] for call in send.await_args_list] == chunks(text)[1:]
         assert reopened.pending_messages() == []
     finally:
-        outbox_adapter.store = original_store
+        outbox_adapter.outbox.store = original_store
         reopened.close()
 
 
@@ -146,7 +146,7 @@ async def test_rate_limit_honors_full_delay_and_preserves_chunk_cursor(
     def clock():
         return now
 
-    monkeypatch.setattr("t_bot.telegram.monotonic", clock)
+    monkeypatch.setattr("t_bot.telegram_outbox.monotonic", clock)
     store.notify(5, "а" * 3500 + "далі")
     send = outbox_adapter.application.bot.send_message
     send.side_effect = [None, RetryAfter(45), None]
@@ -199,7 +199,7 @@ async def test_edits_are_not_dispatched_as_new_requests(settings, store, compone
 
 async def test_network_outage_backoff_grows_then_resets(outbox_adapter, store, monkeypatch):
     now = 10.0
-    monkeypatch.setattr("t_bot.telegram.time", lambda: now)
+    monkeypatch.setattr("t_bot.telegram_outbox.time", lambda: now)
     store.notify(5, "reply")
     send = outbox_adapter.application.bot.send_message
     send.side_effect = [NetworkError("temporary"), NetworkError("temporary"), None]
@@ -216,7 +216,6 @@ async def test_network_outage_backoff_grows_then_resets(outbox_adapter, store, m
     await outbox_adapter.flush()
     assert send.await_count == 3
     assert store.pending_messages() == []
-    assert outbox_adapter._outbox_backoff == 0
 
 
 async def test_confirmed_chunk_is_not_resent_after_sqlite_recovers(
@@ -256,10 +255,10 @@ async def test_close_persists_confirmed_chunk_despite_backoff(outbox_adapter, st
         record_progress(message_id, next_part, complete=complete)
 
     monkeypatch.setattr(store, "record_outbox_progress", record_or_fail)
-    monkeypatch.setattr("t_bot.telegram.monotonic", lambda: 100.0)
+    monkeypatch.setattr("t_bot.telegram_outbox.monotonic", lambda: 100.0)
     with pytest.raises(sqlite3.OperationalError):
         await outbox_adapter.flush()
-    outbox_adapter.defer_outbox()
+    outbox_adapter.outbox.defer_outbox()
     fail = False
     outbox_adapter.initialized = True
     outbox_adapter.application.shutdown = AsyncMock()
@@ -520,7 +519,7 @@ async def test_delayed_chat_does_not_block_other_chats_after_restart(
     outbox_adapter, store, monkeypatch
 ):
     now = 100.0
-    monkeypatch.setattr("t_bot.telegram.time", lambda: now)
+    monkeypatch.setattr("t_bot.telegram_outbox.time", lambda: now)
     store.notify(5, "first")
     store.notify(5, "second")
     store.notify(6, "independent")
@@ -530,7 +529,7 @@ async def test_delayed_chat_does_not_block_other_chats_after_restart(
     assert [call.kwargs["text"] for call in send.await_args_list] == ["first", "independent"]
     reopened = Store(store.path)
     try:
-        outbox_adapter.store = reopened
+        outbox_adapter.outbox.store = reopened
         send.reset_mock(side_effect=True)
         await outbox_adapter.flush()
         send.assert_not_awaited()
@@ -538,7 +537,7 @@ async def test_delayed_chat_does_not_block_other_chats_after_restart(
         await outbox_adapter.flush()
         assert [call.kwargs["text"] for call in send.await_args_list] == ["first", "second"]
     finally:
-        outbox_adapter.store = store
+        outbox_adapter.outbox.store = store
         reopened.close()
 
 

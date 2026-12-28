@@ -144,7 +144,7 @@ async def test_cancelled_report_write_finishes_before_terminal_status(components
             assert release.wait(3)
         replace(source, destination)
 
-    monkeypatch.setattr("t_bot.extension_team.os.replace", delayed)
+    monkeypatch.setattr("t_bot.build_reports.os.replace", delayed)
     report = {
         "id": "b" * 32,
         "extension_id": "demo",
