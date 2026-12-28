@@ -235,6 +235,7 @@ def artifact_fingerprint(candidate: dict, tests: str) -> dict[str, str]:
             "model",
             "parent",
             "permissions",
+            "permission_policy",
         )
     }
     return {

@@ -8,6 +8,7 @@ from typing import Protocol
 
 from t_bot.code_quality import coverage_schema, qa_criteria
 from t_bot.errors import BotError
+from t_bot.expression_checks import expression_coverage
 from t_bot.image_quality import image_contract
 from t_bot.team_evidence import EVIDENCE_SCHEMA, validate_analysis
 from t_bot.tool_contract import (
@@ -402,7 +403,9 @@ class RoleStages:
                     "instruction": "Test ONLY the approved public entrypoint. "
                     "Do not access implementation internals or import __main__. "
                     "Place imports at module level and assertions inside unittest methods. "
-                    "Do not adapt expected results to defective code.",
+                    "Do not adapt expected results to defective code. "
+                    "Cover each explicitly requested operation, function and constant, "
+                    "and test rejected input rather than merely asserting an error field exists.",
                     "user_request": self._request,
                     "image_contract": image_contract(self._request, final_spec),
                 }
@@ -416,24 +419,32 @@ class RoleStages:
         self, final_spec: dict, candidate: dict, tests: str, execution: dict, contract: dict
     ) -> dict:
         criteria = qa_criteria(final_spec)
-        schema = REVIEW_SCHEMA
+        schema: dict = REVIEW_SCHEMA
+        independent = expression_coverage(criteria, candidate) if execution.get("passed") else {}
+        remaining = {
+            key: criterion for key, criterion in criteria.items() if key not in independent
+        }
         if execution.get("passed"):
-            schema = coverage_schema(REVIEW_SCHEMA, criteria, execution.get("test_ids", []))
+            schema = coverage_schema(REVIEW_SCHEMA, remaining, execution.get("test_ids", []))
         result = await self._ask(
             "QA",
             json.dumps(
                 {
                     "phase": "triage",
-                    "checklist": criteria,
+                    "checklist": remaining,
                     "user_request": self._request,
                     "spec": final_spec,
                     "implementation": candidate,
                     "tests": tests,
                     "test_results": execution,
+                    "independent_expression_checks": independent,
                     "image_contract": contract,
                     "instruction": "Approve only if tests passed. For a passing suite fill "
                     "requirement_checks for every checklist ID. Cite an executed test ID and "
-                    "explain which assertion verifies it. Use uncovered for absent or weak "
+                    "explain which assertion verifies it. Criteria in "
+                    "independent_expression_checks "
+                    "are verified by the host; do not include them in requirement_checks. "
+                    "Use uncovered for absent or weak "
                     "checks and return qa. Route code bugs to "
                     "developer, test defects to qa, and contradictory requirements "
                     "to pm; explain findings.",
@@ -444,7 +455,8 @@ class RoleStages:
         )
         if not execution.get("passed"):
             return result
-        checks = result.get("requirement_checks", {})
+        checks = {**result.get("requirement_checks", {}), **independent}
+        result = {**result, "requirement_checks": checks}
         missing = [key for key, item in checks.items() if item["test"] == "uncovered"]
         if missing and result["decision"] == "approve":
             return {

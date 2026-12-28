@@ -126,7 +126,9 @@ def research(team, monkeypatch):
     monkeypatch.setattr(
         team.web,
         "search",
-        lambda *args: {"results": [{"title": "Python", "url": "https://docs.python.org/3/"}]},
+        lambda *args: {
+            "results": [{"title": "Python integers", "url": "https://docs.python.org/3/"}]
+        },
     )
 
 
@@ -179,7 +181,21 @@ def scripted_roles(*, mode, calls):
                 return {"decision": "approve", "findings": []}
             if data.get("supervisor_feedback"):
                 assert model == "qwen3-coder:30b"
-                return {"decision": "approve", "findings": []}
+                return {
+                    "decision": "approve",
+                    "findings": [],
+                    "resolutions": [
+                        {
+                            "objection_id": item["objection_id"],
+                            "code": {
+                                "pointer": "/implementation/source",
+                                "quote": 'return {"doubled": number * 2}',
+                            },
+                            "reason": "Zero times two is zero; the proposed defect is absent.",
+                        }
+                        for item in data["previous_review_objections"]
+                    ],
+                }
             final_reviews = sum(
                 name == "Reviewer" and '"supervisor_feedback"' not in ctx for name, ctx in calls
             )
@@ -506,7 +522,7 @@ async def test_analyst_preserves_goal_during_citation_repair(components, monkeyp
         AsyncMock(
             return_value={
                 "url": "https://docs.python.org/3/",
-                "text": "Official Python\n documentation",
+                "text": "Official Python\n documentation. Integers support arithmetic.",
             }
         ),
     )

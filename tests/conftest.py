@@ -52,7 +52,11 @@ async def components(settings, store, monkeypatch, request):
                 return_value={
                     "url": "https://docs.python.org/3/",
                     "title": "Python",
-                    "text": "Official Python documentation",
+                    "text": (
+                        "Official Python documentation. Integers support arithmetic. "
+                        "The math module provides mathematical functions. "
+                        "The unittest module supports tests."
+                    ),
                     "truncated": False,
                 }
             ),

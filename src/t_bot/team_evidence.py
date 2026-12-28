@@ -5,6 +5,7 @@ import re
 from difflib import SequenceMatcher
 
 from t_bot.errors import BotError
+from t_bot.research_sources import quote_mentions_identifiers
 
 EVIDENCE_SCHEMA = {
     "type": "object",
@@ -21,6 +22,23 @@ class EvidenceError(BotError):
     def __init__(self, message: str, failure_kind: str):
         super().__init__(message)
         self.failure_kind = failure_kind
+
+
+MAX_REVIEW_OBJECTIONS = 20
+REVIEW_RESOLUTIONS_SCHEMA = {
+    "type": "array",
+    "maxItems": MAX_REVIEW_OBJECTIONS,
+    "items": {
+        "type": "object",
+        "additionalProperties": False,
+        "properties": {
+            "objection_id": {"type": "integer", "minimum": 0},
+            "code": EVIDENCE_SCHEMA,
+            "reason": {"type": "string", "minLength": 1, "maxLength": 1000},
+        },
+        "required": ["objection_id", "code", "reason"],
+    },
+}
 
 
 def evidence_text(value: object) -> str:
@@ -149,6 +167,95 @@ def validate_analysis(
                 "analyst_sources",
             )
         validate_evidence({"pointer": "/text", "quote": check.get("quote")}, page, page_quote=True)
+        if not quote_mentions_identifiers(check["conclusion"], check["quote"]):
+            raise EvidenceError(
+                "Analyst: цитата має стосуватися зазначеного API, а не загального опису. "
+                "Наведи дослівний уривок, що містить ідентифікатор із conclusion.",
+                "analyst_sources",
+            )
+
+
+def _code_pointer(pointer: str) -> bool:
+    return pointer == "/implementation/source" or pointer.startswith("/implementation/manifest/")
+
+
+def _line_pointer(pointer: str) -> bool:
+    return re.fullmatch(r"line [1-9][0-9]*", pointer) is not None
+
+
+def _canonical_code_evidence(item: dict, context: dict) -> dict:
+    """Repair an unambiguous line reference without changing its quoted text."""
+    pointer = item.get("pointer", "")
+    quote = item.get("quote", "")
+    source = context.get("implementation", {}).get("source", "")
+    if _line_pointer(pointer) and isinstance(quote, str) and quote.strip():
+        if source.count(quote) == 1 and source.count("\n", 0, source.index(quote)) + 1 == int(
+            pointer.split()[1]
+        ):
+            return {**item, "pointer": "/implementation/source"}
+    return item
+
+
+def _valid_code_evidence(item: dict, context: dict) -> bool:
+    if not _code_pointer(item.get("pointer", "")):
+        return False
+    try:
+        validate_evidence(item, context)
+    except EvidenceError:
+        return False
+    return True
+
+
+def anchored_review_objections(review: dict, context: dict) -> list[dict]:
+    """Keep review allegations with real code anchors even if their basis is malformed."""
+    if review.get("decision") not in {"developer", "pm"}:
+        return []
+    objections = []
+    for item in review.get("justifications", []):
+        code = item.get("code", {})
+        canonical = _canonical_code_evidence(code, context)
+        # Incorrect source line numbers are not accepted as justifications. A unique
+        # exact source quote can still identify an allegation that needs disposition.
+        if _line_pointer(canonical.get("pointer", "")):
+            source = context.get("implementation", {}).get("source", "")
+            quote = canonical.get("quote", "")
+            if isinstance(quote, str) and quote.strip() and source.count(quote) == 1:
+                canonical = {**canonical, "pointer": "/implementation/source"}
+        if not _valid_code_evidence(canonical, context):
+            continue
+        impact = item.get("impact", "")
+        if not isinstance(impact, str) or not impact.strip():
+            continue
+        objections.append({"code": canonical, "basis": item.get("basis", {}), "impact": impact})
+    return objections
+
+
+def validate_review_resolutions(review: dict, objections: list[dict], context: dict) -> None:
+    """A later approval must explicitly dispose of earlier code-anchored objections."""
+    if review.get("decision") != "approve" or not objections:
+        return
+    resolutions = review.get("resolutions", [])
+    ids = [item.get("objection_id") for item in resolutions]
+    if (
+        len(ids) != len(objections)
+        or any(type(index) is not int for index in ids)
+        or set(ids) != set(range(len(objections)))
+    ):
+        raise EvidenceError(
+            "Reviewer: approve не скасовує попередні зауваження. "
+            "Для кожного objection_id додай resolutions із code={pointer,quote} "
+            "і reason, що пояснює, чому дефект не підтверджується.",
+            "review_unresolved",
+        )
+    for item in resolutions:
+        if (
+            not _valid_code_evidence(item.get("code", {}), context)
+            or not str(item.get("reason", "")).strip()
+        ):
+            raise EvidenceError(
+                "Reviewer: кожне спростування потребує фактичного коду та пояснення, не QA.",
+                "review_unresolved",
+            )
 
 
 def validate_review_justifications(review: dict, context: dict) -> None:
@@ -174,12 +281,9 @@ def validate_review_justifications(review: dict, context: dict) -> None:
                 "Reviewer: кожен finding_index має бути унікальним.", "review_basis"
             )
         indices.add(index)
-        code = item.get("code", {})
+        code = _canonical_code_evidence(item.get("code", {}), context)
         basis = item.get("basis", {})
-        if not (
-            code.get("pointer") == "/implementation/source"
-            or code.get("pointer", "").startswith("/implementation/manifest/")
-        ) or not (
+        if not _code_pointer(code.get("pointer", "")) or not (
             basis.get("pointer") in {"/user_request", "/quality_rules"}
             or basis.get("pointer", "").startswith("/spec/")
         ):

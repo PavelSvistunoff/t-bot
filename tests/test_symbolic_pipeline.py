@@ -24,8 +24,8 @@ def specification():
         "source_checks": [
             {
                 "conclusion": "Use official documentation",
-                "url": "https://docs.python.org/3/",
-                "quote": "Official Python documentation",
+                "url": "https://docs.sympy.org/latest/",
+                "quote": "SymPy supports exact finite numbers.",
             }
         ],
     }
@@ -90,6 +90,16 @@ def research(team, monkeypatch):
         lambda *args: {
             "results": [{"title": "SymPy", "url": "https://docs.sympy.org/latest/"}],
         },
+    )
+    monkeypatch.setattr(
+        team.webpages,
+        "read",
+        AsyncMock(
+            return_value={
+                "url": "https://docs.sympy.org/latest/",
+                "text": "SymPy supports exact finite numbers.",
+            }
+        ),
     )
 
 

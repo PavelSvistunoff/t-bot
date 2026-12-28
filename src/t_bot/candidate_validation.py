@@ -1,6 +1,8 @@
 """Check semantic success of a generated tool's example before accepting its candidate."""
 
+import ast
 import math
+import re
 
 from t_bot.errors import BotError
 from t_bot.qa_expectations import python_math_task, reference_value
@@ -57,3 +59,32 @@ def verify_smoke_result(request: str, manifest: dict, result: dict, oracle: dict
         if not matches:
             raise BotError(f"Happy-path повернув {value}, контрольний результат {expected}.")
     return {**summary, "semantics": semantics, "numeric_result": value, "reference": expected}
+
+
+def verify_explicit_execution_restrictions(request: str, source: str) -> None:
+    """Enforce explicit eval/exec prohibitions for direct Python calls, not a sandbox substitute."""
+    denied = set()
+    for clause in re.split(r"[;.!?\n]", request.casefold()):
+        if re.search(r"\b(?:no|never|not|without|forbid\w*|заборон\w*|без|не)\b", clause):
+            denied.update(re.findall(r"\b(eval|exec)\s*\(", clause))
+    if not denied:
+        return
+    if len(source.encode()) > 64000:
+        raise BotError("Код розширення завеликий.")
+    try:
+        tree = ast.parse(source)
+    except SyntaxError as exc:
+        raise BotError(f"Некоректний Python: {exc.msg}") from exc
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        target = node.func
+        if isinstance(target, ast.Name) and target.id in denied:
+            raise BotError(f"Прямий виклик {target.id}() заборонено погодженим запитом.")
+        if (
+            isinstance(target, ast.Attribute)
+            and isinstance(target.value, ast.Name)
+            and target.value.id == "builtins"
+            and target.attr in denied
+        ):
+            raise BotError(f"Прямий виклик builtins.{target.attr}() заборонено запитом.")

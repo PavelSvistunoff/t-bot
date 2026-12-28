@@ -16,6 +16,7 @@ from pathlib import Path
 from t_bot.config import Settings
 from t_bot.dependencies import DependencyResolver
 from t_bot.errors import BotError
+from t_bot.extension_permissions import permission_allowed
 from t_bot.filesystem import (
     BLOCKED_COMPONENTS,
     FileSystem,
@@ -243,6 +244,28 @@ class Sandbox:
         root.mkdir(parents=True, exist_ok=True, mode=0o700)
         return root
 
+    def _require_unmounted_workspace(self, reads: list[Path]) -> None:
+        """Fail closed if the configured workspace would overlap runtime read mounts."""
+        persistent = self.settings.filesystem_root.resolve()
+        system_paths = (
+            (
+                "/System/Library",
+                "/usr/lib",
+                "/Library/Apple",
+                "/usr/share/zoneinfo",
+                "/private/etc/ssl",
+                "/private/etc/hosts",
+                "/private/etc/resolv.conf",
+            )
+            if sys.platform == "darwin"
+            else ("/usr", "/lib", "/lib64", "/etc/ssl/certs", "/etc/hosts", "/etc/resolv.conf")
+        )
+        if any(
+            persistent.is_relative_to(path) or path.is_relative_to(persistent)
+            for path in [*reads, *(Path(path).resolve() for path in system_paths)]
+        ):
+            raise BotError("Ізоляція без workspace потребує окремого від runtime каталогу.")
+
     def command(
         self,
         directory: Path,
@@ -251,10 +274,13 @@ class Sandbox:
         test_workspace: Path | None = None,
         validation_workspace: Path | None = None,
         offline: bool = False,
+        exclude_workspace: bool = False,
     ) -> list[str]:
         worker = str(Path(__file__).with_name("sandbox_worker.py").resolve())
         python = str(Path(sys.executable).absolute())
         reads = self._read_paths(directory, dependencies)
+        if exclude_workspace:
+            self._require_unmounted_workspace(reads)
         writable_names = ("tmp",)
         root = test_workspace or validation_workspace or self.workspace_root()
         allow_network = test_workspace is None and not offline
@@ -463,7 +489,8 @@ class Sandbox:
     async def _prepare_execution_workspace(
         self, isolated: Path, action: str, manifest: dict, validation_workspace: Path | None
     ) -> Path:
-        if action in _QA_ACTIONS:
+        if action in _QA_ACTIONS or not permission_allowed(manifest, "workspace"):
+            # A private scratch directory contains no persistent user data.
             root = isolated / "qa_workspace"
             root.mkdir()
         elif action == "validate" or validation_workspace is not None:
@@ -488,10 +515,12 @@ class Sandbox:
         if action == "test" and directory is not None:
             shutil.copyfile(directory / "tests.py", isolated / "tests.py")
 
-    async def _validate_worker_image_paths(self, root: Path, result: dict) -> None:
+    async def _validate_worker_image_paths(self, root: Path, result: dict, manifest: dict) -> None:
         for key in ("file_path", "image_path", "path"):
             path = result.get(key)
             if isinstance(path, str) and Path(path).suffix.casefold() in IMAGE_SUFFIXES:
+                if not permission_allowed(manifest, "workspace"):
+                    raise BotError("Файловий результат потребує дозволу workspace.")
                 filesystem = FileSystem(root, self.settings.attachment_max_bytes, ())
                 try:
                     await asyncio.to_thread(
@@ -548,9 +577,12 @@ class Sandbox:
                         self.dependency_path(dependencies),
                         test_workspace=root if action in _QA_ACTIONS else None,
                         validation_workspace=root
-                        if action == "validate" or validation_workspace is not None
+                        if action == "validate"
+                        or validation_workspace is not None
+                        or not permission_allowed(manifest, "workspace")
                         else None,
-                        offline=offline,
+                        offline=offline or not permission_allowed(manifest, "network"),
+                        exclude_workspace=not permission_allowed(manifest, "workspace"),
                     ),
                     input_data=data,
                     timeout_seconds=self.settings.sandbox_timeout_seconds,
@@ -561,7 +593,7 @@ class Sandbox:
                 if not isinstance(result, dict):
                     raise BotError("Розширення має повертати JSON-об’єкт.")
                 if action in {"validate", "invoke"} and manifest.get("kind") == "tool":
-                    await self._validate_worker_image_paths(root, result)
+                    await self._validate_worker_image_paths(root, result, manifest)
                 return result
             except (ValueError, TimeoutError) as exc:
                 raise BotError(

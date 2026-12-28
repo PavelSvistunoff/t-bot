@@ -117,8 +117,9 @@ class AdminTools:
         the generator chooses and declares required packages. Installation happens automatically.
         input_from: existing producer tool ID, e.g. word_count; consume its output instead of
         recounting a file. For word_count plots the input is char_frequency, not file_path.
-        permissions: optional legacy manifest metadata. Network and workspace access are always
-        available, including when permissions is omitted or [].
+        permissions: for new Python tools, supply only necessary permissions ("workspace",
+        "network"). [] disables both persistent workspace and network; omit if not specified.
+        Do not grant permissions the user explicitly prohibits.
         Existing ID creates a new version; failed validation leaves the previous version active.
         Set continue_task only when the user asked to perform the original task now,
         not when the user asked only to create or install the extension.
@@ -166,6 +167,7 @@ class AdminTools:
                 permissions=permissions,
                 progress=notify_progress,
                 review_spec=review_spec if approvals else None,
+                permission_request=invocation.original_text,
             )
             result.pop("source", None)
             if continue_task:

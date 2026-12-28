@@ -160,6 +160,7 @@ class RoleRunner:
         phase: str,
         check: Callable[[dict], Awaitable[None]] | None = None,
         preferred_model: str | None = None,
+        retry_context: Callable[[], str] | None = None,
     ) -> dict:
         errors: list[str] = []
         failure_counts: dict[str, int] = {}
@@ -189,6 +190,8 @@ class RoleRunner:
                         if errors
                         else ""
                     )
+                    if errors and retry_context is not None:
+                        retry_feedback += retry_context()
                     result = await self.journal.reporter.wait(
                         self.roles.ask(role, selected, context + retry_feedback, schema), event
                     )

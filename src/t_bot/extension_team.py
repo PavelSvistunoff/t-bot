@@ -16,7 +16,12 @@ from t_bot.ollama import Ollama
 from t_bot.qa_expectations import (
     audit_specification,
 )
-from t_bot.research_sources import select_research_sources
+from t_bot.research_sources import (
+    fallback_sources,
+    refined_query,
+    select_research_sources,
+    source_matches_page,
+)
 from t_bot.spec_approval import SpecReview, pause_deadline
 from t_bot.team_agents import RoleAgents
 from t_bot.team_review import ReviewCoordinator
@@ -79,6 +84,43 @@ class ExtensionTeam:
         self.reports = self.history.reports
         self.recover = self.history.recover
 
+    async def _search_research(self, query: str) -> dict:
+        try:
+            result = await asyncio.to_thread(
+                self.web.search, query, min(3, self.settings.web_search_max_results)
+            )
+            return {**result, "query": query}
+        except (BotError, OSError) as exc:
+            return {"query": query, "error": str(exc)[:1000]}
+
+    async def _read_research_sources(
+        self,
+        selected: list[dict],
+        research: list[dict],
+        record: Callable[[str, dict], Awaitable[None]],
+    ) -> list[dict]:
+        await record("ResearchSources", {"selected": selected})
+        pages = []
+        final_urls: set[str] = set()
+        for result in selected:
+            url = result["url"]
+            try:
+                page = await self.webpages.read(url)
+                if not page.get("text", "").strip():
+                    raise BotError("Сторінка не містить читабельного тексту.")
+                if not source_matches_page(result, page, research):
+                    raise BotError("Прочитаний текст не містить теми пошукового запиту.")
+            except (BotError, OSError) as exc:
+                await record("ReadWebpage", {"requested_url": url, "error": str(exc)[:1000]})
+                continue
+            if page["url"] in final_urls:
+                await record("ReadWebpage", {"requested_url": url, "duplicate_url": page["url"]})
+                continue
+            final_urls.add(page["url"])
+            pages.append(page)
+            await record("ReadWebpage", {"requested_url": url, "page": page})
+        return pages
+
     async def _research(
         self,
         request: str,
@@ -87,45 +129,35 @@ class ExtensionTeam:
         reporter: ProgressReporter,
         record: Callable[[str, dict], Awaitable[None]],
     ) -> tuple[list[dict], list[dict]]:
-        """Gather and record readable source evidence before asking the Analyst to revise."""
+        """Gather relevant readable evidence, with at most one refined search round."""
         reporter.emit(DevelopmentEvent("research", "started", build_id))
-        research = []
-        for query in queries:
-            try:
-                search = await asyncio.to_thread(
-                    self.web.search, query, min(3, self.settings.web_search_max_results)
-                )
-                research.append({**search, "query": query})
-            except (BotError, OSError) as exc:
-                research.append({"query": query, "error": str(exc)[:1000]})
+        research = [await self._search_research(query) for query in dict.fromkeys(queries)]
         await record("WebSearch", {"research": research})
-        pages = []
-        seen_urls: set[str] = set()
-        selected_sources = select_research_sources(research, request)
-        await record("ResearchSources", {"selected": selected_sources})
-        for result in selected_sources:
-            url = result["url"]
-            seen_urls.add(url)
-            try:
-                page = await self.webpages.read(url)
-                if not page.get("text", "").strip():
-                    raise BotError("Сторінка не містить читабельного тексту.")
-                pages.append(page)
-                await record("ReadWebpage", {"requested_url": url, "page": page})
-            except (BotError, OSError) as exc:
-                await record("ReadWebpage", {"requested_url": url, "error": str(exc)[:1000]})
+        selected = select_research_sources(research, request)
+        pages = await self._read_research_sources(selected, research, record)
+        attempts = len(selected)
+        retry = refined_query(queries)
+        if not pages and retry is not None:
+            refined = {**await self._search_research(retry), "refined": True}
+            research.append(refined)
+            await record("WebSearch", {"research": [refined]})
+            selected = fallback_sources(
+                queries, [refined], request, {item["url"] for item in selected}
+            )
+            pages = await self._read_research_sources(selected, research, record)
+            attempts += len(selected)
         reporter.emit(
             DevelopmentEvent(
                 "research",
                 "completed" if pages else "failed",
                 build_id,
-                detail=f"Прочитано сторінок: {len(pages)} із {len(seen_urls)}.",
+                detail=f"Прочитано сторінок: {len(pages)} із {attempts}.",
             )
         )
         if not pages:
             raise BotError(
                 "Аналітик не зміг перевірити джерела через read_webpage: "
-                "немає доступних сторінок із текстом."
+                "немає релевантних доступних сторінок із текстом."
             )
         return research, pages
 

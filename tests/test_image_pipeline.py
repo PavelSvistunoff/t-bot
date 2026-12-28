@@ -70,8 +70,8 @@ def specification():
     result["source_checks"] = [
         {
             "conclusion": "Use documentation",
-            "url": "https://docs.python.org/3/",
-            "quote": "Official Python documentation",
+            "url": "https://pillow.readthedocs.io/",
+            "quote": "Pillow provides drawing operations.",
         }
     ]
     return result
@@ -157,6 +157,16 @@ def research(team, monkeypatch):
         team.web,
         "search",
         lambda *args: {"results": [{"title": "Pillow", "url": "https://pillow.readthedocs.io/"}]},
+    )
+    monkeypatch.setattr(
+        team.webpages,
+        "read",
+        AsyncMock(
+            return_value={
+                "url": "https://pillow.readthedocs.io/",
+                "text": "Pillow provides drawing operations.",
+            }
+        ),
     )
 
 

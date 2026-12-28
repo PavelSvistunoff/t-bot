@@ -1,7 +1,7 @@
 """Developer prompt and manifest contract for a single extension build."""
 
 import json
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 from t_bot.dependencies import package_name
 from t_bot.errors import BotError
@@ -29,7 +29,15 @@ def build_agent(model: str, api_base: str) -> LlmAgent:
 """
 
 
-_FIXED_MANIFEST_FIELDS = ("id", "kind", "version", "parent", "model", "entrypoint")
+_FIXED_MANIFEST_FIELDS = (
+    "id",
+    "kind",
+    "version",
+    "parent",
+    "model",
+    "entrypoint",
+    "permission_policy",
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -37,6 +45,26 @@ class GenerationContract:
     base: Manifest
     overrides: dict
     producer: Manifest | None
+    denied: frozenset[str] = frozenset()
+
+    def restrict(self, denied: set[str]) -> "GenerationContract":
+        if not denied:
+            return self
+        if self.base.kind != "tool":
+            raise BotError(
+                "Обмеження доступу підтримуються для Python-інструментів, не ADK-агентів."
+            )
+        denied_all = self.denied | denied
+        allowed = [name for name in self.base.permissions if name not in denied_all]
+        overrides = dict(self.overrides)
+        if "permissions" in overrides or denied_all == {"workspace", "network"}:
+            overrides["permissions"] = allowed
+        return replace(
+            self,
+            base=self.base.model_copy(update={"permissions": allowed}),
+            overrides=overrides,
+            denied=denied_all,
+        )
 
     @classmethod
     def prepare(
@@ -47,7 +75,7 @@ class GenerationContract:
         fixed_permissions: bool,
         fixed_dependencies: bool,
     ) -> "GenerationContract":
-        overrides: dict = {}
+        overrides: dict = {"permission_policy": base.permission_policy}
         if fixed_permissions:
             overrides["permissions"] = base.permissions
         if producer is not None:
@@ -92,6 +120,10 @@ class GenerationContract:
         manifest_schema["properties"].update(
             {name: {"const": value} for name, value in fixed_fields.items()}
         )
+        if self.denied and "permissions" not in self.overrides:
+            manifest_schema["properties"]["permissions"]["items"] = {
+                "enum": [name for name in ("workspace", "network") if name not in self.denied]
+            }
         return {
             "type": "object",
             "properties": {"source": {"type": "string"}, "manifest": manifest_schema},
@@ -114,7 +146,11 @@ class GenerationContract:
                 if not isinstance(pin, str) or package_name(pin) not in {"google-adk", "litellm"}
             ]
             proposal = {**proposal, "dependencies": extras}
+        if self.base.permission_policy == "enforced" and "permissions" not in proposal:
+            proposal = {**proposal, "permissions": []}
         candidate = Manifest.model_validate(proposal)
+        if self.denied.intersection(candidate.permissions):
+            raise BotError("Developer запросив явно заборонений дозвіл.")
         if any(
             getattr(candidate, name) != getattr(self.base, name) for name in _FIXED_MANIFEST_FIELDS
         ):
@@ -140,6 +176,21 @@ class GenerationContract:
                 "For matplotlib use the Agg backend and set MPLCONFIGDIR under TMPDIR. "
             )
         return context
+
+    def _permission_context(self) -> str:
+        if self.base.permission_policy == "legacy":
+            return "Agent factories are isolated; runtime ADK tools are host-controlled. "
+        fixed = "permissions" in self.overrides
+        return (
+            "Tool permissions are enforced by the host sandbox. Declare only the necessary "
+            "workspace and network permissions; [] means no persistent user workspace or network. "
+            + (f"Fixed permissions: {self.base.permissions}. Do not change them. " if fixed else "")
+            + (
+                f"Prohibited permissions: {sorted(self.denied)}. Never grant them. "
+                if self.denied
+                else ""
+            )
+        )
 
     def prompt(
         self, request: str, allowed_dependencies: set[str], *, approved: bool = False
@@ -172,12 +223,12 @@ class GenerationContract:
             "Agents: build_agent(model: str, api_base: str) returns LlmAgent with LiteLlm "
             "ollama_chat/model. Only name, description, instruction, model constructor fields. "
             "No callbacks, sub_agents or tools in source; relationships are supplied by manifest. "
-            "Host files outside the workspace are forbidden. All extensions have network and DNS "
-            "access by default, even without permissions=['network'] or with permissions=[]. "
-            "Always set a finite HTTP timeout and handle failures explicitly; never report fake "
+            "Host files outside the permitted workspace are forbidden. "
+            + self._permission_context()
+            + "Always set a finite HTTP timeout and handle failures explicitly; never report fake "
             "zero measurements as successful data. Use the real API field names. "
-            "All extensions have persistent workspace access by default, even with permissions=[]. "
-            "The working directory is FILESYSTEM_ROOT: open('example.txt') reads a file there. "
+            "With workspace permission, FILESYSTEM_ROOT refers to the persistent user workspace; "
+            "otherwise it is a disposable empty directory. It is the working directory. "
             "os.environ['FILESYSTEM_ROOT'] provides its absolute path. Do not prefix relative "
             "file paths with workspace/; paths are relative to FILESYSTEM_ROOT itself. "
             "Save returned images in FILESYSTEM_ROOT with unique filenames; return their relative "

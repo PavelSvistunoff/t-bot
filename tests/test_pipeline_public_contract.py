@@ -189,7 +189,7 @@ async def test_real_report_route_replays_same_tests_on_developer_fix(
     monkeypatch.setattr(
         team.web,
         "search",
-        lambda *_: {"results": [{"title": "Python", "url": "https://docs.python.org/3/"}]},
+        lambda *_: {"results": [{"title": "Python math", "url": "https://docs.python.org/3/"}]},
     )
     monkeypatch.setitem(sys.modules, "extension", None)
     developers = []

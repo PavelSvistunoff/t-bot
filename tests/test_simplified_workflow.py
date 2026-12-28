@@ -74,7 +74,9 @@ async def test_only_qa_owns_tests_and_reviewer_sees_developer_code(
     monkeypatch.setattr(
         extensions.team.web,
         "search",
-        lambda *args: {"results": [{"title": "Python", "url": "https://docs.python.org/3/"}]},
+        lambda *args: {
+            "results": [{"title": "Python integers", "url": "https://docs.python.org/3/"}]
+        },
     )
     counts = {"developer": 0, "qa": 0, "reviewer": 0}
 

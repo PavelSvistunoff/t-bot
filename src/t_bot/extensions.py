@@ -22,6 +22,7 @@ from t_bot.errors import BotError
 from t_bot.extension_generation import AGENT_TEMPLATE as AGENT_TEMPLATE
 from t_bot.extension_generation import TOOL_TEMPLATE as TOOL_TEMPLATE
 from t_bot.extension_generation import GenerationContract
+from t_bot.extension_permissions import denied_permissions
 from t_bot.extension_team import ExtensionTeam, TeamFailure
 from t_bot.extension_validation import ExtensionValidation
 from t_bot.manifest import Manifest
@@ -271,6 +272,7 @@ class Extensions:
         permissions: list[str] | None = None,
         progress: ProgressCallback | None = None,
         review_spec: SpecReview | None = None,
+        permission_request: str = "",
     ) -> dict:
         """Build through the team and persist failures even before planning can begin."""
         self.settings.authorize(user_id)
@@ -290,6 +292,7 @@ class Extensions:
                 permissions,
                 progress,
                 review_spec,
+                permission_request,
             )
         except TeamFailure:
             raise
@@ -328,10 +331,12 @@ class Extensions:
         permissions: list[str] | None = None,
         progress: ProgressCallback | None = None,
         review_spec: SpecReview | None = None,
+        permission_request: str = "",
     ) -> dict:
         self.settings.authorize(user_id)
         model = model or self.store.get("model:root", self.settings.default_model)
         reporter = ProgressReporter(progress)
+        default_permissions = [] if kind == "tool" else ["workspace", "network"]
         base = Manifest.model_validate(
             {
                 "id": extension_id,
@@ -343,7 +348,8 @@ class Extensions:
                 "entrypoint": "invoke" if kind == "tool" else "build_agent",
                 "example_usage": request[:2000],
                 "dependencies": [],
-                "permissions": permissions if permissions is not None else ["workspace", "network"],
+                "permissions": permissions if permissions is not None else default_permissions,
+                "permission_policy": "enforced" if kind == "tool" else "legacy",
             }
         )
         if dependencies is not None:
@@ -359,19 +365,26 @@ class Extensions:
             producer.manifest if producer is not None else None,
             fixed_permissions=permissions is not None,
             fixed_dependencies=dependencies is not None,
-        )
+        ).restrict(denied_permissions(request + "\n" + permission_request))
+
+        validation_request = request
 
         async def reference_values(generated: dict, _tests: str, spec: dict) -> dict:
-            return await self.validation.reference_values(request, generated["manifest"], spec)
+            return await self.validation.reference_values(
+                validation_request, generated["manifest"], spec
+            )
 
         async def validate_candidate(generated: dict) -> dict:
-            return await self.validation.validate_candidate(request, contract, generated)
+            return await self.validation.validate_candidate(validation_request, contract, generated)
 
         async def approve(spec: dict) -> dict:
-            nonlocal request
+            nonlocal request, validation_request, contract
             assert review_spec is not None
             approved = await review_spec(spec)
             request = approved["objective"]
+            validation_request = "\n".join([request, *approved.get("requirements", [])])
+            contract = contract.restrict(denied_permissions(validation_request))
+            schema.update(contract.schema())
             return approved
 
         prompt = contract.prompt(request, self.settings.allowed_dependencies)

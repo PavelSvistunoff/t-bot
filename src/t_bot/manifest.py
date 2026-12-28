@@ -38,6 +38,7 @@ class Manifest(BaseModel):
     parent: str = "root"
     dependencies: list[str] = Field(default_factory=list, max_length=64)
     permissions: list[Literal["workspace", "network"]] = Field(default=["workspace", "network"])
+    permission_policy: Literal["legacy", "enforced"] = "legacy"
     input_schema: dict = Field(
         default_factory=lambda: {
             "type": "object",
@@ -98,6 +99,8 @@ class Manifest(BaseModel):
             raise ValueError("Reserved extension ID")
         if self.parent == self.id or (self.kind == "agent" and self.parent != "root"):
             raise ValueError("Invalid parent")
+        if self.permission_policy == "enforced" and self.kind != "tool":
+            raise ValueError("Enforced permissions are supported only for Python tools")
         if self.input_schema.get("type") != "object":
             raise ValueError("Tool arguments must be a JSON object")
         return self

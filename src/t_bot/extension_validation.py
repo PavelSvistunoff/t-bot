@@ -8,8 +8,9 @@ from pathlib import Path
 import jsonschema
 
 from t_bot.arithmetic_checks import check_addition_precision
-from t_bot.candidate_validation import verify_smoke_result
+from t_bot.candidate_validation import verify_explicit_execution_restrictions, verify_smoke_result
 from t_bot.errors import BotError
+from t_bot.expression_checks import check_expression_conformance
 from t_bot.extension_generation import GenerationContract
 from t_bot.image_quality import IMAGE_SUFFIXES, image_contract, random_image_request
 from t_bot.manifest import Manifest
@@ -77,6 +78,7 @@ class ExtensionValidation:
             directory = await asyncio.to_thread(Path(temporary).resolve)
             workspace = directory / "workspace"
             source = generated["source"]
+            verify_explicit_execution_restrictions(request, source)
             result = await self.validate_source(
                 candidate, source, directory, validation_workspace=workspace
             )
@@ -88,6 +90,11 @@ class ExtensionValidation:
                 checks = await check_addition_precision(self.sandbox, manifest, source, workspace)
                 if checks:
                     smoke_result["addition_precision_checks"] = checks
+                expression_checks = await check_expression_conformance(
+                    self.sandbox, request, manifest, source, workspace
+                )
+                if expression_checks:
+                    smoke_result["expression_checks"] = expression_checks
                 smoke_result.update(
                     await self._image_smoke_checks(request, manifest, source, result, workspace)
                 )
