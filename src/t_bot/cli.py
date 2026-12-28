@@ -35,7 +35,7 @@ def validation_error_message(error: ValidationError) -> str:
     return "\n".join(lines)
 
 
-async def doctor(settings: Settings) -> int:
+async def doctor(settings: Settings, *, check_telegram: bool = False) -> int:
     from t_bot.ollama import Ollama
     from t_bot.sandbox import Sandbox
 
@@ -45,6 +45,17 @@ async def doctor(settings: Settings) -> int:
     )
     if configured and not settings.allowed_user_ids:
         print("Увага: порожній ALLOWED_USER_IDS відкриває доступ усім.")
+
+    telegram_ok = configured
+    if check_telegram and configured:
+        from t_bot.telegram_connection import probe_telegram
+
+        try:
+            await probe_telegram(settings)
+            print("Telegram getMe: OK")
+        except BotError as exc:
+            print(exc)
+            telegram_ok = False
 
     isolated = await Sandbox(settings).ready()
     print("OS sandbox:", "OK" if isolated else "UNAVAILABLE (extensions disabled)")
@@ -64,7 +75,7 @@ async def doctor(settings: Settings) -> int:
             print("Default model:", exc)
             return 1
         print("Default model: OK")
-        return 0 if isolated and configured else 1
+        return 0 if isolated and telegram_ok else 1
     finally:
         await ollama.close()
 
@@ -146,8 +157,10 @@ def reject_symlinks(directory: str, names: list[str]) -> list[str]:
 def main() -> None:
     parser = argparse.ArgumentParser(description="Telegram + Google ADK + Ollama (без Docker)")
     subcommands = parser.add_subparsers(dest="command", required=True)
-    for name in ("run", "worker", "doctor", "stop"):
+    for name in ("run", "worker", "stop"):
         subcommands.add_parser(name)
+    doctor_parser = subcommands.add_parser("doctor")
+    doctor_parser.add_argument("--telegram", action="store_true", help="Check Telegram getMe")
     backup_parser = subcommands.add_parser("backup")
     backup_parser.add_argument("destination", type=Path)
     args = parser.parse_args()
@@ -166,7 +179,7 @@ def main() -> None:
 
             code = asyncio.run(run_worker(settings))
         elif args.command == "doctor":
-            code = asyncio.run(doctor(settings))
+            code = asyncio.run(doctor(settings, check_telegram=args.telegram))
         elif args.command == "stop":
             from t_bot.supervisor import stop_supervisor
 

@@ -32,6 +32,8 @@ class Settings(BaseSettings):
     model_config = SettingsConfigDict(env_file=".env", extra="ignore")
 
     telegram_bot_token: SecretStr = SecretStr("")
+    telegram_connect_timeout_seconds: Annotated[int, Field(ge=1, le=60)] = 5
+    telegram_read_timeout_seconds: Annotated[int, Field(ge=1, le=120)] = 5
     allowed_user_ids: Annotated[set[int], NoDecode] = Field(default_factory=set)
     host_services: Annotated[dict[str, HostService], Field(max_length=12)] = Field(
         default_factory=dict

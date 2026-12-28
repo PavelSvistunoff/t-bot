@@ -23,6 +23,7 @@ from t_bot.ollama import Ollama
 from t_bot.screenshot import ScreenCapture, ScreenImage
 from t_bot.spec_approval import SpecApprovals
 from t_bot.store import Store, is_sqlite_locked
+from t_bot.telegram_connection import connection_error
 from t_bot.telegram_outbox import TelegramOutbox
 from t_bot.telegram_outbox import chunks as chunks
 from t_bot.tool_names import BASIC_TOOL_DESCRIPTIONS
@@ -112,6 +113,10 @@ class TelegramAdapter:
             .token(
                 settings.telegram_bot_token.get_secret_value(),
             )
+            .connect_timeout(settings.telegram_connect_timeout_seconds)
+            .read_timeout(settings.telegram_read_timeout_seconds)
+            .get_updates_connect_timeout(settings.telegram_connect_timeout_seconds)
+            .get_updates_read_timeout(settings.telegram_read_timeout_seconds)
             .build()
         )
         self.application.add_handler(
@@ -524,11 +529,17 @@ class TelegramAdapter:
         await self.outbox.flush()
 
     async def start(self) -> None:
-        await self.application.initialize()  # getMe verifies the configured token.
+        try:
+            await self.application.initialize()  # getMe verifies the configured token.
+        except TelegramError as error:
+            raise connection_error("getMe / initialize", error) from error
         self.initialized = True
         await self.application.start()
         assert self.application.updater is not None
-        await self.application.updater.start_polling(drop_pending_updates=False)
+        try:
+            await self.application.updater.start_polling(drop_pending_updates=False)
+        except TelegramError as error:
+            raise connection_error("polling / bootstrap", error) from error
         self.sender = asyncio.create_task(self.outbox.deliver(), name="telegram-outbox")
 
     async def stop_polling(self) -> None:
@@ -546,5 +557,9 @@ class TelegramAdapter:
         try:
             if self.initialized:
                 await self.outbox.drain()
+            else:
+                # Application.shutdown is a no-op after failed initialize; Bot may
+                # already have opened its HTTP request pools.
+                await self.application.bot.shutdown()
         finally:
             await self.application.shutdown()
