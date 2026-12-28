@@ -17,6 +17,7 @@ from t_bot.qa_expectations import (
     audit_specification,
 )
 from t_bot.research_sources import select_research_sources
+from t_bot.spec_approval import SpecReview, pause_deadline
 from t_bot.team_agents import RoleAgents
 from t_bot.team_review import ReviewCoordinator
 from t_bot.team_role_runs import RoleRunner, RunJournal
@@ -128,11 +129,13 @@ class ExtensionTeam:
         return research, pages
 
     @asynccontextmanager
-    async def _pipeline_deadline(self, report: dict, journal: RunJournal) -> AsyncIterator[None]:
+    async def _pipeline_deadline(
+        self, report: dict, journal: RunJournal
+    ) -> AsyncIterator[asyncio.Timeout]:
         """Enforce the shared deadline and persist the outcome of an interrupted build."""
         try:
-            async with asyncio.timeout(self.settings.extension_team_timeout_seconds):
-                yield
+            async with asyncio.timeout(self.settings.extension_team_timeout_seconds) as deadline:
+                yield deadline
         except asyncio.CancelledError:
             await journal.checkpoint(
                 status="cancelled", error="Конвеєр скасовано; поточні артефакти збережено."
@@ -163,6 +166,8 @@ class ExtensionTeam:
         validate: Callable[[dict], Awaitable[dict]],
         execute_tests: Callable[[dict, str], Awaitable[dict]],
         progress: ProgressCallback | None = None,
+        review_spec: SpecReview | None = None,
+        approved_context: Callable[[], str] | None = None,
         reference_values: Callable[[dict, str, dict], Awaitable[dict]] | None = None,
     ) -> dict:
         self.settings.authorize(user_id)
@@ -204,7 +209,7 @@ class ExtensionTeam:
         async def gather_evidence(queries: list[str]) -> tuple[list[dict], list[dict]]:
             return await self._research(request, queries, report["id"], reporter, record)
 
-        async with self._pipeline_deadline(report, journal):
+        async with self._pipeline_deadline(report, journal) as deadline:
             clean_code = await asyncio.to_thread(
                 _read_developer_rules, self.settings.extension_developer_rules_file
             )
@@ -215,6 +220,7 @@ class ExtensionTeam:
             specification_audit = audit_specification(request, final_spec)
             await record("SpecificationAudit", specification_audit)
             state = RoundState.from_specification_audit(final_spec, specification_audit)
+            needs_approval = True
             async for round_plan in self.rounds.round_schedule(state, role_runner, journal):
                 if state.target == "pm":
                     specification = await stages.revise_specification(
@@ -222,6 +228,25 @@ class ExtensionTeam:
                     )
                     await journal.record_specification(specification)
                     state.apply_specification_revision(specification)
+                    needs_approval = True
+
+                if review_spec and needs_approval:
+                    await journal.checkpoint(stage="UserApproval")
+                    with pause_deadline(deadline):
+                        approved_spec = await review_spec(state.specification)
+                    self.settings.authorize(user_id)
+                    if approved_spec != state.specification:
+                        await journal.record_specification(approved_spec)
+                        state.apply_specification_revision(approved_spec)
+                        state.candidate = {}
+                        state.feedback = {}
+                    request = approved_spec["objective"]
+                    stages = RoleStages(request, ask_role)
+                    reviewer = ReviewCoordinator(request, supervisor, role_runner, journal)
+                    if approved_context:
+                        developer_context = approved_context()
+                    await record("UserApproval", {"approved": True, "specification": approved_spec})
+                    needs_approval = False
 
                 if state.target == "developer":
                     proposal = await stages.propose_candidate(

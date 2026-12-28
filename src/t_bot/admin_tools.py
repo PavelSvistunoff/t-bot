@@ -11,6 +11,7 @@ from t_bot.errors import BotError
 from t_bot.extension_team import TeamFailure
 from t_bot.extensions import Extensions
 from t_bot.ollama import Ollama
+from t_bot.spec_approval import SpecApprovals, pause_deadline
 from t_bot.store import Store
 from t_bot.tool_names import BASIC_TOOL_DESCRIPTIONS
 
@@ -34,6 +35,7 @@ class AdminTools:
         self.extensions = extensions
         self.restart = restart
         self.authorize_tool = authorize
+        self.approvals: SpecApprovals | None = None
 
     @property
     def functions(self) -> list[Callable]:
@@ -102,7 +104,7 @@ class AdminTools:
         permissions: list[str] | None = None,
         continue_task: bool = False,
     ) -> dict:
-        """Build through PM, Analyst/web research, PM approval, Developer, QA and Reviewer.
+        """Build through PM, Analyst/web research, PM, user approval, Developer, QA and Reviewer.
 
         Activation requires executed happy/failure tests and Developer code approval.
         Failures return a saved team report instead of activating unverified code.
@@ -122,6 +124,20 @@ class AdminTools:
         not when the user asked only to create or install the extension.
         """
         invocation = self.authorize_tool()
+
+        approvals = self.approvals
+
+        async def review_spec(spec: dict) -> dict:
+            assert approvals is not None
+            with pause_deadline(invocation.deadline):
+                return await approvals.review(
+                    invocation.user_id,
+                    invocation.chat_id,
+                    invocation.job_id,
+                    extension_id,
+                    invocation.original_text or request,
+                    spec,
+                )
 
         def notify_progress(event: DevelopmentEvent) -> None:
             self.settings.authorize(invocation.user_id)
@@ -149,6 +165,7 @@ class AdminTools:
                 input_from=input_from,
                 permissions=permissions,
                 progress=notify_progress,
+                review_spec=review_spec if approvals else None,
             )
             result.pop("source", None)
             if continue_task:

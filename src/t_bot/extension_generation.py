@@ -123,7 +123,12 @@ class GenerationContract:
             )
         return context
 
-    def prompt(self, request: str, allowed_dependencies: set[str]) -> str:
+    def prompt(
+        self, request: str, allowed_dependencies: set[str], *, approved: bool = False
+    ) -> str:
+        base = self.base
+        if approved:
+            base = base.model_copy(update={"description": request, "example_usage": request})
         template = (
             TOOL_TEMPLATE
             if self.base.kind == "tool"
@@ -169,6 +174,6 @@ class GenerationContract:
             "constructors, not sympify/parse_expr on arbitrary strings. "
             "No dependencies unless explicitly needed; "
             f"{dependency_policy}{explicit_dependencies}{self._producer_context()}"
-            f"Base manifest: {self.base.model_dump_json()}. Template:\n{template}\n"
+            f"Base manifest: {base.model_dump_json()}. Template:\n{template}\n"
             f"User request: {request}"
         )

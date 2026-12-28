@@ -43,6 +43,7 @@ async def run_worker(settings: Settings) -> int:
             cleanup.push_async_callback(adapter.stop_polling)
             cleanup.callback(setattr, jobs, "accepting", False)
             runtime.screenshot_sender = adapter.send_screenshot
+            runtime.admin.approvals = adapter.approvals
             runtime.file_sender = adapter.send_file
             await extensions.team.recover(
                 {(r.manifest.id, r.manifest.version): r.digest for r in extensions.records()}

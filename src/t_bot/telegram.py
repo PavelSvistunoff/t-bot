@@ -21,6 +21,7 @@ from t_bot.incoming_documents import SAVE_DOCUMENT, IncomingDocuments
 from t_bot.jobs import Jobs
 from t_bot.ollama import Ollama
 from t_bot.screenshot import ScreenCapture, ScreenImage
+from t_bot.spec_approval import SpecApprovals
 from t_bot.store import Store, is_sqlite_locked
 from t_bot.telegram_outbox import TelegramOutbox
 from t_bot.telegram_outbox import chunks as chunks
@@ -102,6 +103,7 @@ class TelegramAdapter:
         self.ollama = ollama
         self.extensions = extensions
         self.jobs = jobs
+        self.approvals = SpecApprovals(store)
         self.restart = restart
         self.host = HostAdmin(settings, store)
         self.incoming_documents = IncomingDocuments(settings, store)
@@ -358,6 +360,8 @@ class TelegramAdapter:
         parts = text.split()
         command = parts[0].split("@")[0].lower()
         args = parts[1:]
+        if command in {"/approve", "/edit_spec"}:
+            return self.approvals.respond(command, text, user_id, chat_id)
         if command in HOST_COMMANDS:
             return await self.host.dispatch(command, args, user_id, chat_id)
         if command == SAVE_DOCUMENT:

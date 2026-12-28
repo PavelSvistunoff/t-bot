@@ -27,6 +27,7 @@ from t_bot.extension_validation import ExtensionValidation
 from t_bot.manifest import Manifest
 from t_bot.ollama import Ollama
 from t_bot.sandbox import Sandbox
+from t_bot.spec_approval import SpecReview
 from t_bot.store import Store
 
 
@@ -269,6 +270,7 @@ class Extensions:
         input_from: str = "",
         permissions: list[str] | None = None,
         progress: ProgressCallback | None = None,
+        review_spec: SpecReview | None = None,
     ) -> dict:
         """Build through the team and persist failures even before planning can begin."""
         self.settings.authorize(user_id)
@@ -286,6 +288,7 @@ class Extensions:
                 input_from,
                 permissions,
                 progress,
+                review_spec,
             )
         except TeamFailure:
             raise
@@ -323,6 +326,7 @@ class Extensions:
         input_from: str = "",
         permissions: list[str] | None = None,
         progress: ProgressCallback | None = None,
+        review_spec: SpecReview | None = None,
     ) -> dict:
         self.settings.authorize(user_id)
         model = model or self.store.get("model:root", self.settings.default_model)
@@ -362,6 +366,13 @@ class Extensions:
         async def validate_candidate(generated: dict) -> dict:
             return await self.validation.validate_candidate(request, contract, generated)
 
+        async def approve(spec: dict) -> dict:
+            nonlocal request
+            assert review_spec is not None
+            approved = await review_spec(spec)
+            request = approved["objective"]
+            return approved
+
         prompt = contract.prompt(request, self.settings.allowed_dependencies)
         schema = contract.schema()
         reporter.emit(DevelopmentEvent("preparation", "completed"))
@@ -371,6 +382,10 @@ class Extensions:
             user_id=user_id,
             model=model,
             developer_context=prompt,
+            review_spec=approve if review_spec else None,
+            approved_context=lambda: contract.prompt(
+                request, self.settings.allowed_dependencies, approved=True
+            ),
             developer_schema=schema,
             validate=validate_candidate,
             execute_tests=self.validation.execute_tests,

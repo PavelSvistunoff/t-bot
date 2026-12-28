@@ -802,3 +802,98 @@ async def test_recovery_reuses_qa_and_only_publishes_an_approved_version(
         assert (extensions.directory(active.manifest) / "tests.py").read_text() == TESTS
     else:
         assert extensions.records(active_only=False) == [previous]
+
+
+async def test_telegram_spec_edits_replace_model_requirements_before_development(
+    components, settings, store, monkeypatch
+):
+    from t_bot.jobs import Jobs
+    from t_bot.telegram import TelegramAdapter
+
+    runtime, extensions, _, control = components
+    adapter = TelegramAdapter(
+        settings, store, runtime.ollama, extensions, Jobs(settings, store, runtime), control
+    )
+    runtime.admin.approvals = adapter.approvals
+    research(extensions.team, monkeypatch)
+    calls = []
+    notices = asyncio.Queue()
+    notify = store.notify
+
+    def capture(chat_id, text):
+        notify(chat_id, text)
+        if text.startswith("ТЗ ·"):
+            notices.put_nowait(text)
+
+    async def ask(role, model, context, schema):
+        if role == "Developer":
+            calls.append(context)
+            raise BotError("Stop after inspecting Developer input")
+        if "queries" in schema["properties"]:
+            return {"queries": ["Python unittest official docs"]}
+        return {**spec(), "requirements": ["search_web"]}
+
+    monkeypatch.setattr(store, "notify", capture)
+    monkeypatch.setattr(extensions.team.roles, "ask", ask)
+    token = current_invocation.set(Invocation(1, 5, 77, original_text="Double an integer"))
+    try:
+        task = asyncio.create_task(
+            runtime.create_extension("Double via search_web", "tool", "doubler")
+        )
+    finally:
+        current_invocation.reset(token)
+    try:
+        first = await asyncio.wait_for(notices.get(), 3)
+        assert "Double an integer" in first and "search_web" in first
+        code = first.split("/approve ")[1].split()[0]
+        assert not calls
+        with pytest.raises(BotError):
+            await adapter.command(f"/approve {code}", 1, 6)
+        settings.allowed_user_ids = {1, 2}
+        with pytest.raises(BotError):
+            await adapter.command(f"/approve {code}", 2, 5)
+        await adapter.command(f"/edit_spec {code} 2 Multiply locally\nReturn integer", 1, 5)
+        second = await asyncio.wait_for(notices.get(), 3)
+        assert "search_web" not in second and "Return integer" in second
+        assert not calls
+        with pytest.raises(BotError):
+            await adapter.command(f"/approve {code}", 1, 5)
+        latest = second.split("/approve ")[1].split()[0]
+        await adapter.command(f"/approve {latest}", 1, 5)
+        result = await asyncio.wait_for(task, 5)
+        assert calls and all("Multiply locally" in c and "search_web" not in c for c in calls)
+        report = extensions.team.report(result["team_run_id"], 1)
+        assert report["final_spec"]["requirements"] == ["Multiply locally", "Return integer"]
+        assert not adapter.approvals.pending
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+
+async def test_spec_timeout_discards_approval_code(store, monkeypatch):
+    from t_bot.spec_approval import SpecApprovals
+
+    monkeypatch.setattr("t_bot.spec_approval.APPROVAL_SECONDS", 0)
+    approvals = SpecApprovals(store)
+    with pytest.raises(BotError, match="Час погодження"):
+        await approvals.review(1, 5, 77, "doubler", "Double", spec())
+    assert not approvals.pending
+
+
+async def test_cancel_during_spec_review_invalidates_pending_decision(store, monkeypatch):
+    from t_bot.spec_approval import SpecApprovals
+
+    approvals = SpecApprovals(store)
+    delivered = asyncio.Event()
+    monkeypatch.setattr(store, "notify", lambda chat, text: delivered.set())
+    task = asyncio.create_task(approvals.review(1, 5, 77, "doubler", "Double", spec()))
+    await asyncio.wait_for(delivered.wait(), 1)
+    code = next(iter(approvals.pending))
+    with pytest.raises(BotError):
+        approvals.respond("/edit_spec", f"/edit_spec {code} 2 " + "x" * 1001, 1, 5)
+    assert not task.done()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    with pytest.raises(BotError):
+        approvals.respond("/approve", f"/approve {code}", 1, 5)

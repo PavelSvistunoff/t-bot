@@ -52,6 +52,7 @@ ROOT_AGENT_INSTRUCTION = (
     "Використовуй інструменти для фактичних дій; не вигадуй їх виконання. "
     "Можеш перезапускати себе через restart_bot, створювати Python-інструменти, "
     "ADK-агентів і субагентів через create_extension та керувати ними. "
+    "У create_extension передай мету користувача без вигаданих вимог до API чи інструментів. "
     "Перед вибором моделі перевір list_resources. Для нового розширення поясни "
     "результат перевірки, ID, можливості й приклад використання. Розширення "
     "та зміни моделей зазвичай стають доступними з наступного повідомлення. "
@@ -107,6 +108,7 @@ class Invocation:
     deadline: asyncio.Timeout | None = None
     build_calls: int = 0
     prior_action: bool = False
+    original_text: str = ""
 
 
 current_invocation: ContextVar[Invocation] = ContextVar("current_invocation")
@@ -428,7 +430,7 @@ class AgentRuntime:
         self.settings.authorize(user_id)
         if len(text) > self.settings.max_input_chars:
             raise BotError("Повідомлення завелике. Скоротіть запит.")
-        token = current_invocation.set(Invocation(user_id, chat_id, job_id))
+        token = current_invocation.set(Invocation(user_id, chat_id, job_id, original_text=text))
         try:
             async with asyncio.timeout(self.settings.task_timeout_seconds) as deadline:
                 current_invocation.get().deadline = deadline
