@@ -41,11 +41,16 @@ def review_signals(source: str) -> list[ReviewSignal]:
 
 
 def qa_criteria(spec: dict) -> dict[str, str]:
-    return {
+    criteria = {
         f"{prefix}{index}": text
         for field, prefix in (("requirements", "R"), ("acceptance_criteria", "A"))
         for index, text in enumerate(spec[field], 1)
     }
+    if "tool_contract" in spec:
+        contract = spec["tool_contract"]
+        criteria["C1"] = contract["success_behavior"]
+        criteria["C2"] = contract["error_behavior"]
+    return criteria
 
 
 def coverage_schema(base: dict, criteria: dict, test_ids: list[str]) -> dict:

@@ -11,6 +11,8 @@ import mimetypes
 import os
 import resource
 import sys
+import traceback
+import unittest
 from pathlib import Path
 
 import jsonschema
@@ -59,15 +61,81 @@ def agent_spec(agent, manifest: dict) -> dict:
     return {"name": agent.name, "description": agent.description, "instruction": agent.instruction}
 
 
+def _qa_load_failure(target: str, exc: Exception) -> dict:
+    return {
+        "passed": False,
+        "target": target,
+        "tests_run": 0,
+        "feedback": "".join(traceback.format_exception(exc))[-4000:],
+    }
+
+
+class _QaResult(unittest.TextTestResult):
+    """Use real traceback origins from unittest, never the model's proposed owner."""
+
+    def __init__(self, *args, extension_file: str, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.extension_file = extension_file
+        self.code_errors = 0
+        self.test_errors = 0
+
+    def _has_extension_frame(self, error) -> bool:
+        return any(
+            frame.filename == self.extension_file for frame in traceback.extract_tb(error[2])
+        )
+
+    def addError(self, test, err):
+        if self._has_extension_frame(err):
+            # A failure-path exception may be valid behavior with a wrong QA oracle.
+            if ".test_failure_" not in test.id():
+                self.code_errors += 1
+        else:
+            self.test_errors += 1
+        super().addError(test, err)
+
+    def addFailure(self, test, err):
+        if self._has_extension_frame(err):
+            self.code_errors += 1
+        super().addFailure(test, err)
+
+
+def _load_qa_suite(path: Path):
+    spec = importlib.util.spec_from_file_location("extension_tests", path)
+    if spec is None or spec.loader is None:
+        raise ValueError("Cannot load QA tests")
+    tests = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(tests)
+    return unittest.defaultTestLoader.loadTestsFromModule(tests)
+
+
+def _test_ids(node):
+    if isinstance(node, unittest.TestSuite):
+        return [item for child in node for item in _test_ids(child)]
+    return [node.id()]
+
+
+def _qa_owner(result: _QaResult) -> str | None:
+    # A real defect takes priority over simultaneous test failures. Assertion-only
+    # failures remain ambiguous (the test's oracle could be wrong).
+    if result.code_errors:
+        return "developer"
+    if result.test_errors:
+        return "qa"
+    return None
+
+
 def run_tests(directory: str) -> dict:
     """Run QA's unittest suite; require executable happy/failure assertions."""
-    import ast
     import io
-    import unittest
+    from functools import partial
 
     path = Path(directory) / "tests.py"
-    source = path.read_text()
-    tree = ast.parse(source)
+    try:
+        source = path.read_text()
+        tree = ast.parse(source)
+        suite = _load_qa_suite(path)
+    except Exception as exc:
+        return _qa_load_failure("qa", exc)
     assertions = sum(
         isinstance(node, ast.Assert)
         or (
@@ -77,19 +145,7 @@ def run_tests(directory: str) -> dict:
         )
         for node in ast.walk(tree)
     )
-    spec = importlib.util.spec_from_file_location("extension_tests", path)
-    if spec is None or spec.loader is None:
-        raise ValueError("Cannot load QA tests")
-    tests = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(tests)
-    suite = unittest.defaultTestLoader.loadTestsFromModule(tests)
-
-    def test_ids(node):
-        if isinstance(node, unittest.TestSuite):
-            return [item for child in node for item in test_ids(child)]
-        return [node.id()]
-
-    identifiers = test_ids(suite)
+    identifiers = _test_ids(suite)
     coverage = {
         category: any(".test_" + category + "_" in name for name in identifiers)
         for category in ("happy", "failure")
@@ -104,8 +160,14 @@ def run_tests(directory: str) -> dict:
             "test_failure_* methods.",
         }
     output = io.StringIO()
-    result = unittest.TextTestRunner(stream=output, verbosity=1).run(suite)
+    result = unittest.TextTestRunner(
+        stream=output,
+        verbosity=1,
+        resultclass=partial(_QaResult, extension_file=str(Path(directory) / "extension.py")),
+    ).run(suite)
     complete = result.testsRun == len(identifiers) and not result.skipped
+    assert isinstance(result, _QaResult)
+    owner = _qa_owner(result)
     return {
         "passed": result.wasSuccessful() and complete and not result.expectedFailures,
         "tests_run": result.testsRun,
@@ -115,6 +177,7 @@ def run_tests(directory: str) -> dict:
         "errors": [text[-4000:] for _, text in result.errors[:10]],
         "skipped": len(result.skipped),
         "output": output.getvalue()[-8000:],
+        **({"target": owner, "failure_origin": "traceback"} if owner else {}),
     }
 
 
@@ -314,11 +377,15 @@ async def run(request: dict) -> dict:
     if action == "reference":
         return symbolic_references(request["payload"]["expressions"])
     manifest = request["manifest"]
+    if action == "test":
+        try:
+            load_module(request["directory"])
+        except Exception as exc:
+            return _qa_load_failure("developer", exc)
+        return run_tests(request["directory"])
     module = load_module(request["directory"])
     if action == "image_probe":
         return await probe_images(module, manifest)
-    if action == "test":
-        return run_tests(request["directory"])
     function = getattr(module, manifest["entrypoint"])
     if manifest["kind"] != "tool":
         agent = function(manifest["model"], "http://127.0.0.1:11434")

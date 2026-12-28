@@ -28,6 +28,7 @@ from t_bot.team_stages import (
     RoleStages,
     RoundState,
 )
+from t_bot.tool_contract import validate_tool_contract
 from t_bot.web_search import WebSearch
 from t_bot.webpage import WebpageReader
 
@@ -154,6 +155,31 @@ class ExtensionTeam:
             )
             raise TeamFailure(report) from exc
 
+    async def _approve_specification(
+        self,
+        state: RoundState,
+        review_spec: SpecReview,
+        deadline: asyncio.Timeout,
+        user_id: int,
+        developer_schema: dict,
+        journal: RunJournal,
+    ) -> dict:
+        await journal.checkpoint(stage="UserApproval")
+        with pause_deadline(deadline):
+            approved = await review_spec(state.specification)
+        self.settings.authorize(user_id)
+        if "tool_contract" in state.specification and "tool_contract" not in approved:
+            raise BotError("Погоджена редакція має зберігати контракт інструмента.")
+        if "tool_contract" in approved:
+            validate_tool_contract(approved["tool_contract"], developer_schema)
+        if approved != state.specification:
+            await journal.record_specification(approved)
+            state.apply_specification_revision(approved)
+            state.candidate = {}
+            state.feedback = {}
+        await journal.record("UserApproval", {"approved": True, "specification": approved})
+        return approved
+
     async def run(
         self,
         *,
@@ -215,7 +241,7 @@ class ExtensionTeam:
                 _read_developer_rules, self.settings.extension_developer_rules_file
             )
             final_spec = await stages.prepare_initial_specification(
-                developer_context, gather_evidence
+                developer_context, gather_evidence, developer_schema
             )
             await journal.record_specification(final_spec)
             specification_audit = audit_specification(request, final_spec)
@@ -232,21 +258,16 @@ class ExtensionTeam:
                     needs_approval = True
 
                 if review_spec and needs_approval:
-                    await journal.checkpoint(stage="UserApproval")
-                    with pause_deadline(deadline):
-                        approved_spec = await review_spec(state.specification)
-                    self.settings.authorize(user_id)
-                    if approved_spec != state.specification:
-                        await journal.record_specification(approved_spec)
-                        state.apply_specification_revision(approved_spec)
-                        state.candidate = {}
-                        state.feedback = {}
+                    approved_spec = await self._approve_specification(
+                        state, review_spec, deadline, user_id, developer_schema, journal
+                    )
                     request = approved_spec["objective"]
                     stages = RoleStages(request, ask_role, kind=kind)
+                    stages.set_developer_schema(developer_schema)
                     reviewer = ReviewCoordinator(request, supervisor, role_runner, journal)
-                    if approved_context:
-                        developer_context = approved_context()
-                    await record("UserApproval", {"approved": True, "specification": approved_spec})
+                    developer_context = (
+                        approved_context() if approved_context else developer_context
+                    )
                     needs_approval = False
 
                 if state.target == "developer":

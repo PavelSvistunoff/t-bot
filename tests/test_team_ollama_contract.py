@@ -29,6 +29,22 @@ async def test_role_pipeline_http_boundary(components, settings, monkeypatch, ca
         "happy_path": ["Integer input succeeds"],
         "failure_path": ["Reject strings"],
     }
+    contract = {
+        "input_schema": {
+            "type": "object",
+            "properties": {"number": {"type": "integer"}},
+            "required": ["number"],
+        },
+        "output_schema": {
+            "type": "object",
+            "properties": {"doubled": {"type": "integer"}},
+            "required": ["doubled"],
+        },
+        "example": {"number": 3},
+        "example_result": {"doubled": 6},
+        "success_behavior": "3 returns doubled=6",
+        "error_behavior": "Reject non-integers",
+    }
     url = "https://docs.python.org/3/"
     quote = "Official Python documentation"
     monkeypatch.setattr(team.web, "search", lambda *_: {"results": [{"url": url, "title": quote}]})
@@ -69,7 +85,10 @@ async def test_role_pipeline_http_boundary(components, settings, monkeypatch, ca
             assert "# Runtime rules for Developer" in body["messages"][0]["content"]
             result = {
                 "source": "def invoke(payload):\n    return {'doubled': payload['number'] * 2}\n",
-                "manifest": {"id": "doubler"},
+                "manifest": {
+                    "id": "doubler",
+                    **{key: contract[key] for key in ("input_schema", "output_schema", "example")},
+                },
             }
         elif "tests" in props:
             result = {"tests": ["import unittest", "import extension"], "notes": "Fixed fixture"}
@@ -79,13 +98,17 @@ async def test_role_pipeline_http_boundary(components, settings, monkeypatch, ca
                 "findings": [],
                 "requirement_checks": {
                     key: {"test": "suite.test_happy_double", "reason": "Checks 3 doubles to 6"}
-                    for key in ("R1", "A1")
+                    for key in ("R1", "A1", "C1", "C2")
                 },
             }
         elif "decision" in props:
             result = {"decision": "approve", "findings": []}
         else:
-            result = spec
+            result = (
+                {**spec, "tool_contract": contract}
+                if "tool_contract" in schema.get("required", [])
+                else spec
+            )
         return httpx.Response(200, json={"message": {"content": json.dumps(result)}})
 
     validate = AsyncMock(side_effect=lambda proposal: proposal)

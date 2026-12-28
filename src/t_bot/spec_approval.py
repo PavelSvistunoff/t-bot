@@ -1,6 +1,7 @@
 """Owner-scoped Telegram approval of one revision at a time."""
 
 import asyncio
+import json
 import secrets
 from collections.abc import Awaitable, Callable, Iterator
 from contextlib import contextmanager
@@ -12,6 +13,7 @@ import jsonschema
 from t_bot.errors import BotError
 from t_bot.store import Store
 from t_bot.team_stages import SPEC_SCHEMA
+from t_bot.tool_contract import validate_tool_contract
 
 SpecReview = Callable[[dict], Awaitable[dict]]
 
@@ -21,6 +23,7 @@ SECTIONS = {
     "3": ("acceptance_criteria", "Критерії приймання"),
     "4": ("happy_path", "Успішні сценарії"),
     "5": ("failure_path", "Обробка помилок"),
+    "6": ("tool_contract", "Публічний контракт (JSON)"),
 }
 APPROVAL_SECONDS = 900
 
@@ -95,6 +98,16 @@ class SpecApprovals:
         if command != "/edit_spec" or len(parts) != 4 or parts[2] not in SECTIONS:
             raise BotError("/edit_spec КОД НОМЕР_РОЗДІЛУ НОВИЙ_ТЕКСТ")
         field, _ = SECTIONS[parts[2]]
+        if field == "tool_contract":
+            if field not in draft.spec:
+                raise BotError("Це ТЗ не містить контракту інструмента.")
+            try:
+                contract = json.loads(parts[3])
+                validate_tool_contract(contract)
+            except (ValueError, TypeError) as exc:
+                raise BotError("Контракт має бути коректним JSON-об’єктом.") from exc
+            draft.decision.set_result({**draft.spec, field: contract})
+            return "Контракт оновлено. Перевірте нову редакцію ТЗ."
         lines = [line.strip() for line in parts[3].splitlines() if line.strip()]
         updated = {**draft.spec, field: parts[3].strip() if field == "objective" else lines}
         field_schema = SPEC_SCHEMA["properties"][field]
@@ -107,8 +120,13 @@ class SpecApprovals:
 def render_spec(token: str, job_id: int, name: str, original: str, spec: dict) -> str:
     sections = [f"ТЗ · {name} · задача {job_id}", f"Ваше повідомлення\n{original}"]
     for number, (key, label) in SECTIONS.items():
+        if key == "tool_contract" and key not in spec:
+            continue
         value = spec[key]
-        body = value if isinstance(value, str) else "\n".join(f"• {line}" for line in value)
+        if key == "tool_contract":
+            body = json.dumps(value, ensure_ascii=False, indent=2)
+        else:
+            body = value if isinstance(value, str) else "\n".join(f"• {line}" for line in value)
         sections.append(f"{number}. {label}\n{body}")
     sections.append(
         "Developer чекає на погодження. На розгляд разом із правками є 15 хвилин.\n"

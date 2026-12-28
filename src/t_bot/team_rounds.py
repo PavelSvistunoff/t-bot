@@ -26,6 +26,7 @@ from t_bot.team_stages import (
     RoundPlan,
     RoundState,
 )
+from t_bot.tool_contract import ContractMismatch, check_candidate_contract
 
 _REWORK_LABELS = {"qa": "QA", "pm": "PM", "developer": "Developer"}
 
@@ -48,7 +49,9 @@ class DevelopmentRounds:
         await journal.checkpoint(attempt_candidate=proposal)
         journal.reporter.emit(DevelopmentEvent("validation", "started", journal.build_id))
         try:
+            check_candidate_contract(state.specification, proposal)
             state.candidate = await validate(proposal)
+            check_candidate_contract(state.specification, state.candidate)
             state.last_valid_candidate = copy.deepcopy(state.candidate)
             await journal.checkpoint(
                 last_valid_candidate=state.last_valid_candidate,
@@ -63,6 +66,8 @@ class DevelopmentRounds:
         except (BotError, ValueError, OSError) as exc:
             state.candidate = copy.deepcopy(state.last_valid_candidate)
             state.feedback = {"validation_error": str(exc)[-3000:]}
+            if isinstance(exc, ContractMismatch):
+                state.feedback["target"] = "developer"
             await journal.record(
                 "Validation",
                 state.feedback,
@@ -147,6 +152,8 @@ class DevelopmentRounds:
             raise BotError(
                 "Зациклення: повторюються однакові помилки після доопрацювань. " + artifacts
             )
+        if evidence.get("target") in {"qa", "developer"}:
+            return proposed
         return escalation["target"]
 
     async def check_revised_specification(
@@ -264,6 +271,11 @@ class DevelopmentRounds:
     ) -> dict | None:
         triage = qa.triage
         execution = qa.execution
+        if qa.target == "infrastructure":
+            raise BotError(
+                "Середовище QA недоступне; кандидат і тести збережені. "
+                + str(execution.get("feedback", ""))[:500]
+            )
         if triage is None or not qa.approved:
             # Routing evidence is the actual execution; model commentary is feedback.
             state.target = await self._choose_rework_route(

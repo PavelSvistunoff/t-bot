@@ -132,7 +132,11 @@ class ExtensionValidation:
         candidate = Manifest.model_validate(generated["manifest"])
         try:
             if len(tests.encode()) > 32000:
-                raise BotError("QA-тести перевищують 32000 байтів.")
+                return {
+                    "passed": False,
+                    "target": "qa",
+                    "feedback": "QA-тести перевищують 32000 байтів.",
+                }
             try:
                 ast.parse(tests)
             except SyntaxError as exc:
@@ -147,4 +151,4 @@ class ExtensionValidation:
                 (directory / "tests.py").write_text(tests)
                 return await self.sandbox.execute(directory, candidate.model_dump(), "test", {})
         except (BotError, ValueError, OSError) as exc:
-            return {"passed": False, "target": "qa", "feedback": str(exc)[-4000:]}
+            return {"passed": False, "target": "infrastructure", "feedback": str(exc)[-4000:]}

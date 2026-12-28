@@ -56,6 +56,8 @@ ROLE_INSTRUCTIONS = {
     "test_failure_*. Import extension, use unittest.mock for external APIs. "
     "The tests field MUST be an array of Python source lines, one string per line, "
     "preserving indentation (4 spaces inside a class, 8 inside its methods). "
+    "Never import from __main__ or import private implementation classes. "
+    "Do not execute assertions or calls at module import; use unittest methods. "
     "Use import extension and the manifest entrypoint: extension.invoke(payload) for tools, "
     "extension.build_agent(model, api_base) for agent factories. Never import your_module. "
     "ValueError and TypeError are builtins: do not import them. "
@@ -121,8 +123,39 @@ class StructuredOllama(BaseLlm):
 def _format_qa_tests(lines: list[str], answer: str) -> str:
     source = "\n".join(lines) + "\n"
     tree = ast.parse(source, filename="tests.py")
-    placeholders = {"import_extension", "your_module", "your_extension", "pytest"}
+    placeholders = {"import_extension", "your_module", "your_extension", "pytest", "__main__"}
+    for statement in tree.body:
+        if isinstance(statement, ast.Assert) or (
+            isinstance(statement, ast.Expr) and not isinstance(statement.value, ast.Constant)
+        ):
+            raise RoleOutputError(
+                "QA: assertions and calls belong inside unittest methods, not module scope.",
+                answer,
+            )
+    aliases = {
+        alias.asname or alias.name
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Import)
+        for alias in node.names
+        if alias.name == "extension"
+    }
     for node in ast.walk(tree):
+        if (
+            isinstance(node, ast.Attribute)
+            and isinstance(node.value, ast.Name)
+            and node.value.id in aliases
+            and node.attr not in {"invoke", "build_agent"}
+        ):
+            raise RoleOutputError(
+                "QA: use the public extension entrypoint, not implementation attributes.",
+                answer,
+            )
+        if isinstance(node, ast.ImportFrom) and node.module == "extension":
+            if any(alias.name not in {"invoke", "build_agent"} for alias in node.names):
+                raise RoleOutputError(
+                    "QA: import only the public extension entrypoint (invoke or build_agent).",
+                    answer,
+                )
         modules = (
             [node.module or ""]
             if isinstance(node, ast.ImportFrom)
@@ -134,7 +167,7 @@ def _format_qa_tests(lines: list[str], answer: str) -> str:
             raise RoleOutputError(
                 "QA: неправильний імпорт тестованого модуля. Використайте лише "
                 "import extension і entrypoint з маніфесту, unittest та unittest.mock. "
-                "Модулів import_extension/your_module/pytest тут немає.",
+                "Модулі import_extension/your_module/pytest/__main__ не є публічним API.",
                 answer,
             )
     return source

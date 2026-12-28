@@ -7,14 +7,17 @@ from dataclasses import dataclass, field
 from typing import Protocol
 
 from t_bot.code_quality import coverage_schema, qa_criteria
+from t_bot.errors import BotError
 from t_bot.image_quality import image_contract
 from t_bot.team_evidence import EVIDENCE_SCHEMA, validate_analysis
+from t_bot.tool_contract import TOOL_CONTRACT_SCHEMA, bind_tool_schema, validate_tool_contract
 
 SPEC_SCHEMA: dict = {
     "type": "object",
     "additionalProperties": False,
     "properties": {
         "objective": {"type": "string", "minLength": 1, "maxLength": 2000},
+        "tool_contract": TOOL_CONTRACT_SCHEMA,
         **{
             name: {
                 "type": "array",
@@ -194,11 +197,13 @@ class QaAssessment:
 
     def rework_label(self, target: str) -> str:
         if self.triage is None:
-            return "PM" if target == "pm" else "QA"
+            return {"pm": "PM", "qa": "QA", "developer": "Developer"}[target]
         return "QA" if target == "qa" else target.capitalize()
 
     @property
     def target(self) -> str:
+        if self.execution.get("target") in {"qa", "developer", "infrastructure"}:
+            return self.execution["target"]
         if self.triage is None:
             return "qa"
         decision = self.triage["decision"]
@@ -230,6 +235,8 @@ class RoleStages:
 
     def __init__(self, request: str, ask_role: _RoleCall, *, kind: str = "tool"):
         self._constraints = {}
+        self._kind = kind
+        self._developer_schema: dict = {}
         if kind in {"agent", "subagent"}:
             self._constraints["host_contract"] = (
                 "Binding Google ADK factory contract. Research Google ADK LlmAgent and "
@@ -247,11 +254,28 @@ class RoleStages:
         self._request = request
         self._ask = ask_role
 
+    def set_developer_schema(self, schema: dict) -> None:
+        self._developer_schema = schema
+
+    def _final_spec_schema(self) -> dict:
+        schema = copy.deepcopy(SPEC_SCHEMA)
+        if self._kind == "tool":
+            schema["required"].append("tool_contract")
+        else:
+            schema["properties"].pop("tool_contract")
+        return schema
+
+    async def _check_interface(self, specification: dict) -> None:
+        if "tool_contract" in specification:
+            validate_tool_contract(specification["tool_contract"], self._developer_schema)
+
     async def prepare_initial_specification(
         self,
         developer_context: str,
         gather_evidence: Callable[[list[str]], Awaitable[tuple[list[dict], list[dict]]]],
+        developer_schema: dict | None = None,
     ) -> dict:
+        self._developer_schema = developer_schema or {}
         draft = await self._ask(
             "PM",
             "USER REQUEST:\n"
@@ -305,10 +329,18 @@ class RoleStages:
                     "draft": draft,
                     **self._constraints,
                     "analyst_revision": analysis,
+                    "tool_contract_instruction": (
+                        "For tools finalize tool_contract with exact input/output JSON schemas, "
+                        "safe example payload, expected result (null if nondeterministic), "
+                        "explicit expected behavior and error behavior. "
+                        "Preserve user and caller constraints; prefer narrow schemas."
+                    ),
+                    "developer_schema": self._developer_schema,
                 }
             ),
-            SPEC_SCHEMA,
+            self._final_spec_schema(),
             "pm_final",
+            check=self._check_interface,
         )
 
     async def revise_specification(
@@ -317,6 +349,12 @@ class RoleStages:
         feedback: dict,
         check: Callable[[dict], Awaitable[None]],
     ) -> dict:
+        async def check_revision(specification: dict) -> None:
+            if "tool_contract" in final_spec and "tool_contract" not in specification:
+                raise BotError("PM не може вилучити погоджений контракт інструмента.")
+            await self._check_interface(specification)
+            await check(specification)
+
         return await self._ask(
             "PM",
             json.dumps(
@@ -327,16 +365,17 @@ class RoleStages:
                     "Use reference evidence. "
                     "Apply the supplied corrections to the EXACT section/index. "
                     "Do not leave the old contradictory example elsewhere. "
-                    "Preserve unrelated requirements and return the full task.",
+                    "Preserve unrelated requirements and the public tool_contract unless "
+                    "a concrete contract contradiction requires an explicitly approved revision.",
                     "user_request": self._request,
                     **self._constraints,
                     "current_spec": final_spec,
                     "feedback": feedback,
                 }
             ),
-            SPEC_SCHEMA,
+            self._final_spec_schema(),
             "pm_revision",
-            check=check,
+            check=check_revision,
         )
 
     async def write_qa_suite(
@@ -352,6 +391,10 @@ class RoleStages:
                     **self._constraints,
                     "previous_tests": tests,
                     "checklist": qa_criteria(final_spec),
+                    "instruction": "Test ONLY the approved public entrypoint. "
+                    "Do not access implementation internals or import __main__. "
+                    "Place imports at module level and assertions inside unittest methods. "
+                    "Do not adapt expected results to defective code.",
                     "user_request": self._request,
                     "image_contract": image_contract(self._request, final_spec),
                 }
@@ -423,7 +466,7 @@ class RoleStages:
             + clean_code
             + "\nPREVIOUS SOURCE AND FEEDBACK:\n"
             + json.dumps({"candidate": state.candidate, "feedback": state.feedback}),
-            developer_schema,
+            bind_tool_schema(developer_schema, state.specification),
             "developer",
             preferred_model=preferred_model,
         )
@@ -436,12 +479,12 @@ class RoleStages:
         reuse_tests: bool,
     ) -> QaAssessment:
         # A fresh candidate must still pass the same failed suite.
-        if not reuse_tests:
+        if not reuse_tests and not (state.target == "developer" and state.tests):
             state.tests = await self.write_qa_suite(
                 state.specification, state.candidate, state.feedback, state.tests
             )
         execution, contract = await execute_qa_suite(state)
-        if execution.get("target") == "qa":
+        if execution.get("target") in {"qa", "developer", "infrastructure"}:
             return QaAssessment(execution, contract, triage=None)
         triage = await self.triage_qa_results(
             state.specification, state.candidate, state.tests, execution, contract
