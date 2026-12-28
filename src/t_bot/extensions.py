@@ -196,7 +196,9 @@ class Extensions:
                 if tests:
                     (staging / "tests.py").write_text(tests)
                 (staging / "manifest.json").write_text(manifest.model_dump_json(indent=2))
-                self.publish_staged(record, staging, target, user_id)
+                await self.store.retry_write(
+                    lambda: self.publish_staged(record, staging, target, user_id)
+                )
             return record
 
     def publish_staged(
@@ -233,7 +235,7 @@ class Extensions:
             jsonschema.validate(payload, record.manifest.input_schema)
         except jsonschema.ValidationError as exc:
             raise BotError(f"Некоректні аргументи інструмента: {exc.message[:300]}") from exc
-        self.store.audit(user_id, "extension.invoke", record.manifest.id)
+        await self.store.audit_async(user_id, "extension.invoke", record.manifest.id)
         result = await self.sandbox.execute(
             path,
             record.manifest.model_dump(),
@@ -268,24 +270,26 @@ class Extensions:
                     path, record.manifest.model_dump(), "validate", {}, verified_source=source
                 )
                 self.check_graph([r for r in active if r.manifest.id != extension_id] + [record])
-                with self.store.transaction() as db:
-                    db.execute("UPDATE extensions SET active=0 WHERE id=?", (extension_id,))
-                    db.execute(
-                        "UPDATE extensions SET active=1 WHERE id=? AND version=?",
-                        (extension_id, version),
-                    )
-                    self.store.audit(user_id, "extension." + action, extension_id)
             elif action in {"disable", "delete"}:
                 if not any(r.manifest.id == extension_id for r in self.records(active_only=False)):
                     raise BotError("Розширення не знайдено.")
                 self.check_graph([r for r in active if r.manifest.id != extension_id])
-                with self.store.transaction() as db:
-                    db.execute("UPDATE extensions SET active=0 WHERE id=?", (extension_id,))
-                    if action == "delete":
-                        db.execute("UPDATE extensions SET deleted=1 WHERE id=?", (extension_id,))
-                    self.store.audit(user_id, "extension." + action, extension_id)
             else:
                 raise BotError("Невідома операція з розширенням.")
+
+            def commit() -> None:
+                with self.store.transaction() as db:
+                    db.execute("UPDATE extensions SET active=0 WHERE id=?", (extension_id,))
+                    if action in {"enable", "rollback"}:
+                        db.execute(
+                            "UPDATE extensions SET active=1 WHERE id=? AND version=?",
+                            (extension_id, version),
+                        )
+                    elif action == "delete":
+                        db.execute("UPDATE extensions SET deleted=1 WHERE id=?", (extension_id,))
+                    self.store.audit(user_id, "extension." + action, extension_id)
+
+            await self.store.retry_write(commit)
             return f"{extension_id}: {action}; застосовується з наступного повідомлення."
 
     async def create(
@@ -546,9 +550,23 @@ class Extensions:
             )
         except asyncio.CancelledError:
             report = self.team.report(build_id, user_id)
-            report.update(status="cancelled", stage="activation", error="Активацію скасовано.")
-            await self.team.save(report)
-            reporter.emit(DevelopmentEvent("activation", "cancelled", build_id))
+            digest = hashlib.sha256(generated["source"].encode()).hexdigest()
+            published = next(
+                (
+                    item
+                    for item in self.records()
+                    if item.manifest.id == candidate.id
+                    and item.manifest.version == candidate.version
+                    and item.digest == digest
+                ),
+                None,
+            )
+            if published is not None:
+                await self._record_activation(report, published, generated, reporter)
+            else:
+                report.update(status="cancelled", stage="activation", error="Активацію скасовано.")
+                await self.team.save(report)
+                reporter.emit(DevelopmentEvent("activation", "cancelled", build_id))
             raise
         except (BotError, ValueError, OSError) as exc:
             report = self.team.report(build_id, user_id)
@@ -557,6 +575,13 @@ class Extensions:
             reporter.emit(DevelopmentEvent("activation", "failed", build_id))
             raise TeamFailure(report) from exc
         report = self.team.report(build_id, user_id)
+        await self._record_activation(report, record, generated, reporter)
+        return record
+
+    async def _record_activation(
+        self, report: dict, record: ExtensionRecord, generated: dict, reporter: ProgressReporter
+    ) -> None:
+        build_id = report["id"]
         report.update(
             status="active",
             stage="completed",
@@ -572,4 +597,3 @@ class Extensions:
                 detail=f"Активовано версію {record.manifest.version}.",
             )
         )
-        return record

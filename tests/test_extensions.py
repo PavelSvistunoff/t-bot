@@ -220,3 +220,40 @@ async def test_declared_schema_dialect_matches_install_and_invocation(components
     assert await extensions.invoke(record, {"value": 5}, 1) == {"quantity": 5}
     with pytest.raises(BotError, match="Некоректні аргументи"):
         await extensions.invoke(record, {"value": 0}, 1)
+
+
+@pytest.mark.parametrize("published", [False, True])
+async def test_cancel_during_activation_tracks_actual_registry(components, monkeypatch, published):
+    import asyncio
+
+    from t_bot.development_progress import ProgressReporter
+
+    _, extensions, _, _ = components
+    candidate = manifest()
+    build = {
+        "team_run_id": "a" * 32,
+        "candidate": {"manifest": candidate.model_dump(), "source": SOURCE},
+        "tests": "",
+    }
+    await extensions.team.save(
+        {
+            "id": build["team_run_id"],
+            "status": "approved",
+            "stage": "activation",
+            "extension_id": candidate.id,
+            "user_id": 1,
+        }
+    )
+    original = extensions.install
+
+    async def interrupt(*args, **kwargs):
+        if published:
+            await original(*args, **kwargs)
+        raise asyncio.CancelledError
+
+    monkeypatch.setattr(extensions, "install", interrupt)
+    with pytest.raises(asyncio.CancelledError):
+        await extensions._activate_build(build, candidate, 1, ProgressReporter())
+    report = extensions.team.report(build["team_run_id"], 1)
+    assert report["status"] == ("active" if published else "cancelled")
+    assert bool(extensions.records()) == published

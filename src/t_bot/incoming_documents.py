@@ -12,7 +12,7 @@ import httpx
 from telegram import Bot, Document
 from telegram.error import TelegramError
 
-from t_bot.basic_tools import run_sync_operation
+from t_bot.blocking_io import run_sync_operation
 from t_bot.config import Settings
 from t_bot.errors import BotError
 from t_bot.filesystem import FileSystem

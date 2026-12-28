@@ -60,9 +60,14 @@ class Store:
         self.connection.executescript("""
             CREATE INDEX IF NOT EXISTS outbox_pending
                 ON outbox(id) WHERE sent=0 AND delivery_error IS NULL;
+            CREATE INDEX IF NOT EXISTS outbox_chat_pending
+                ON outbox(chat_id,id) WHERE sent=0 AND delivery_error IS NULL;
             CREATE INDEX IF NOT EXISTS jobs_by_conversation
                 ON jobs(user_id, chat_id, id DESC);
         """)
+
+        # Runtime writers retry asynchronously. Synchronous callbacks must never wait on locks.
+        self.connection.execute("PRAGMA busy_timeout=0")
 
     def _migrate_outbox(self) -> None:
         with self.transaction() as db:
@@ -71,6 +76,11 @@ class Store:
                 db.execute("ALTER TABLE outbox ADD COLUMN next_part INTEGER NOT NULL DEFAULT 0")
             if "delivery_error" not in columns:
                 db.execute("ALTER TABLE outbox ADD COLUMN delivery_error TEXT")
+
+            if "retry_count" not in columns:
+                db.execute("ALTER TABLE outbox ADD COLUMN retry_count INTEGER NOT NULL DEFAULT 0")
+            if "next_attempt_at" not in columns:
+                db.execute("ALTER TABLE outbox ADD COLUMN next_attempt_at REAL NOT NULL DEFAULT 0")
 
     @contextmanager
     def transaction(self) -> Iterator[sqlite3.Connection]:
@@ -98,26 +108,16 @@ class Store:
         finally:
             self.transaction_depth -= 1
 
-    def _try_write_without_lock_wait[T](self, write: Callable[[], T]) -> T:
-        # This connection stays on its owning thread, and there is no await while the
-        # setting is overridden or while write() holds a transaction.
-        timeout_ms = int(self.connection.execute("PRAGMA busy_timeout").fetchone()[0])
-        self.connection.execute("PRAGMA busy_timeout=0")
-        try:
-            return write()
-        finally:
-            self.connection.execute(f"PRAGMA busy_timeout={timeout_ms}")
-
     async def retry_write[T](self, write: Callable[[], T]) -> T:
         """Try a short, synchronous write; wait asynchronously only for lock contention."""
         for delay in _SQLITE_RETRY_DELAYS_SECONDS:
             try:
-                return self._try_write_without_lock_wait(write)
+                return write()
             except sqlite3.OperationalError as exc:
                 if not is_sqlite_locked(exc):
                     raise
                 await asyncio.sleep(delay)
-        return self._try_write_without_lock_wait(write)
+        return write()
 
     def close(self) -> None:
         self.connection.close()
@@ -129,6 +129,17 @@ class Store:
     def set(self, key: str, value: Any) -> None:
         with self.transaction() as db:
             db.execute("INSERT OR REPLACE INTO settings VALUES (?, ?)", (key, json.dumps(value)))
+
+    async def change_model(self, user_id: int, agent_id: str, model: str) -> None:
+        def commit() -> None:
+            with self.transaction():
+                self.set("model:" + agent_id, model)
+                self.audit(user_id, "model", f"{agent_id}:{model}")
+
+        await self.retry_write(commit)
+
+    async def audit_async(self, user_id: int, action: str, details: str) -> None:
+        await self.retry_write(lambda: self.audit(user_id, action, details))
 
     def claim_update(self, update_id: int) -> bool:
         with self.transaction() as db:
@@ -226,10 +237,33 @@ class Store:
             )
         ]
 
+    def ready_messages(self, now: float) -> list[dict]:
+        """Exclude a delayed message and all later messages in its chat before LIMIT."""
+        rows = self.connection.execute(
+            """
+            SELECT m.* FROM outbox m WHERE m.sent=0 AND m.delivery_error IS NULL
+            AND NOT EXISTS (
+                SELECT 1 FROM outbox earlier WHERE earlier.chat_id=m.chat_id
+                AND earlier.sent=0 AND earlier.delivery_error IS NULL
+                AND earlier.id<=m.id AND earlier.next_attempt_at>?
+            ) ORDER BY m.id LIMIT 20
+        """,
+            (now,),
+        )
+        return [dict(row) for row in rows]
+
+    def delay_message(self, message_id: int, deadline: float) -> None:
+        with self.transaction() as db:
+            db.execute(
+                "UPDATE outbox SET retry_count=retry_count+1,next_attempt_at=? WHERE id=?",
+                (deadline, message_id),
+            )
+
     def record_outbox_progress(self, message_id: int, next_part: int, *, complete: bool) -> None:
         with self.transaction() as db:
             db.execute(
-                "UPDATE outbox SET next_part=?, sent=? WHERE id=?",
+                "UPDATE outbox SET next_part=?, sent=?, retry_count=0, next_attempt_at=0 "
+                "WHERE id=?",
                 (next_part, int(complete), message_id),
             )
 

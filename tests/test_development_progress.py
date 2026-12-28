@@ -128,3 +128,49 @@ async def test_notification_failure_does_not_interrupt_development():
     assert await reporter.wait(operation(), DevelopmentEvent("developer", "started")) == {
         "done": True
     }
+
+
+async def test_cancelled_report_write_finishes_before_terminal_status(components, monkeypatch):
+    import os
+    from threading import Event
+
+    team = components[1].team
+    started, release = Event(), Event()
+    replace = os.replace
+
+    def delayed(source, destination):
+        if not started.is_set():
+            started.set()
+            assert release.wait(3)
+        replace(source, destination)
+
+    monkeypatch.setattr("t_bot.extension_team.os.replace", delayed)
+    report = {
+        "id": "b" * 32,
+        "extension_id": "demo",
+        "user_id": 1,
+        "stage": "QA",
+        "status": "running",
+    }
+
+    async def run():
+        try:
+            await team.save(report)
+        except asyncio.CancelledError:
+            await team.save({**report, "status": "cancelled"})
+            raise
+
+    task = asyncio.create_task(run())
+    try:
+        assert await asyncio.to_thread(started.wait, 2)
+        task.cancel()
+        await asyncio.sleep(0)
+        task.cancel()
+        await asyncio.sleep(0)
+        assert not task.done()
+        assert not (team.directory / report["id"] / "report.json").exists()
+    finally:
+        release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert team.report(report["id"], 1)["status"] == "cancelled"

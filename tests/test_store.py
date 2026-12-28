@@ -115,6 +115,8 @@ def test_migrate_legacy_outbox_without_losing_pending_records(tmp_path):
                 "sent": 0,
                 "next_part": 0,
                 "delivery_error": None,
+                "retry_count": 0,
+                "next_attempt_at": 0.0,
             }
         ]
     finally:

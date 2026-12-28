@@ -3,14 +3,13 @@ import json
 import logging
 import sqlite3
 from functools import partial
-from time import monotonic
+from time import monotonic, time
 
 from telegram import Bot, InputFile, Message, Update
 from telegram.error import (
     BadRequest,
     ChatMigrated,
     Forbidden,
-    NetworkError,
     RetryAfter,
     TelegramError,
 )
@@ -158,7 +157,7 @@ class TelegramAdapter:
         self.settings.authorize(user_id)
         if not data or len(data) > self.settings.attachment_max_bytes:
             raise BotError("Розмір вкладення має бути від 1 до ATTACHMENT_MAX_BYTES байтів.")
-        self.store.audit(user_id, "attachment.send", str(chat_id))
+        await self.store.audit_async(user_id, "attachment.send", str(chat_id))
         try:
             message = await self.application.bot.send_document(
                 chat_id=chat_id,
@@ -171,7 +170,7 @@ class TelegramAdapter:
                 "Не вдалося підтвердити надсилання файлу. Перевірте чат і з’єднання; "
                 "запит автоматично не повторюється."
             ) from exc
-        self.store.audit(user_id, "attachment.sent", str(chat_id))
+        await self.store.audit_async(user_id, "attachment.sent", str(chat_id))
         return {
             "status": "sent",
             "chat_id": chat_id,
@@ -209,7 +208,7 @@ class TelegramAdapter:
     async def send_screenshot(self, user_id: int, chat_id: int) -> dict:
         self.settings.authorize(user_id)
         async with self.screenshot_lock:
-            self.store.audit(user_id, "screenshot.capture", str(chat_id))
+            await self.store.audit_async(user_id, "screenshot.capture", str(chat_id))
             image = await self.screen_capture.capture()
             try:
                 message, delivery = await self._send_screen_image(image, chat_id)
@@ -218,7 +217,7 @@ class TelegramAdapter:
                     "Не вдалося підтвердити надсилання скріншота. Перевірте чат і з’єднання; "
                     "запит автоматично не повторюється."
                 ) from exc
-            self.store.audit(user_id, "screenshot.sent", str(chat_id))
+            await self.store.audit_async(user_id, "screenshot.sent", str(chat_id))
             return {
                 "status": "sent",
                 "chat_id": chat_id,
@@ -404,7 +403,7 @@ class TelegramAdapter:
             case "/builds":
                 return await self._list_build_reports(user_id)
             case "/build":
-                return await self._read_build_report(args, user_id)
+                return await self._read_build_report(args, user_id, chat_id)
             case "/models":
                 return "\n".join(await self.ollama.models()) or "Моделей немає."
             case "/model":
@@ -438,11 +437,27 @@ class TelegramAdapter:
         reports = await asyncio.to_thread(self.extensions.team.reports, user_id)
         return json.dumps(reports, ensure_ascii=False, indent=2) if reports else "Конвеєрів немає."
 
-    async def _read_build_report(self, args: list[str], user_id: int) -> str:
+    async def _read_build_report(self, args: list[str], user_id: int, chat_id: int) -> str:
         if len(args) != 1:
             raise BotError("/build BUILD_ID")
         report = await asyncio.to_thread(self.extensions.team.report, args[0], user_id)
-        return json.dumps(report, ensure_ascii=False, indent=2)
+        data = await asyncio.to_thread(
+            lambda: json.dumps(report, ensure_ascii=False, indent=2).encode("utf-8")
+        )
+        summary = (
+            f"Конвеєр {report['id']} · {report['extension_id']}\n"
+            f"Статус {report['status']} · етап {report['stage']}\n"
+            f"Викликів моделі {report.get('calls', 0)}"
+        )
+        if report.get("error"):
+            summary += "\n" + str(report["error"])[:500]
+        if len(data) > self.settings.attachment_max_bytes:
+            return summary + "\nЗвіт перевищує ліміт вкладення. Файл збережено у team_runs."
+        try:
+            await self.send_file(user_id, chat_id, "report.json", data)
+        except BotError as exc:
+            return summary + "\n" + str(exc)
+        return summary
 
     def _read_extension_source(self, args: list[str]) -> str:
         if len(args) not in {1, 2}:
@@ -468,10 +483,7 @@ class TelegramAdapter:
         await self.ollama.require_model(model)
         if agent_id != "root" and self.extensions.get(agent_id).manifest.kind == "tool":
             raise BotError("Інструмент не має моделі.")
-        await self.store.retry_write(lambda: self.store.set("model:" + agent_id, model))
-        await self.store.retry_write(
-            lambda: self.store.audit(user_id, "model", f"{agent_id}:{model}")
-        )
+        await self.store.change_model(user_id, agent_id, model)
         return f"{agent_id}: {model}; застосовується з наступного повідомлення."
 
     def _list_extensions(self, command: str) -> str:
@@ -543,7 +555,10 @@ class TelegramAdapter:
         # The API may have accepted a chunk even if SQLite could not save its cursor.
         # Retry that write before sending more text in this process.
         await self._persist_outbox_receipt()
-        for message in self.store.pending_messages():
+        blocked: set[int] = set()
+        for message in self.store.ready_messages(time()):
+            if message["chat_id"] in blocked:
+                continue
             parts = chunks(message["text"])
             try:
                 for index in range(message["next_part"], len(parts)):
@@ -552,6 +567,7 @@ class TelegramAdapter:
                     )
                     self._outbox_receipt = (message["id"], index + 1, index + 1 == len(parts))
                     await self._persist_outbox_receipt()
+                    message["retry_count"] = 0
             except RetryAfter as exc:
                 seconds = exc.retry_after
                 delay = seconds.total_seconds() if hasattr(seconds, "total_seconds") else seconds
@@ -567,14 +583,13 @@ class TelegramAdapter:
                     "telegram.message_undeliverable",
                     extra={"outbox_id": message["id"], "error_type": error_type},
                 )
-            except NetworkError:
-                # Only the in-flight part has an uncertain delivery outcome.
-                self.defer_outbox()
-                return
             except TelegramError as exc:
-                self._outbox_resume_at = monotonic() + 5
+                delay = min(30, 2 ** min(5, message["retry_count"]))
+                await self.store.retry_write(
+                    partial(self.store.delay_message, message["id"], time() + delay)
+                )
+                blocked.add(message["chat_id"])
                 logger.warning("telegram.delivery_failed", extra={"error_type": type(exc).__name__})
-                return
 
     async def deliver(self) -> None:
         while self.sending:

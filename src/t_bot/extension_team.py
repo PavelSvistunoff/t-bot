@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import Protocol
 from uuid import uuid4
 
+from t_bot.blocking_io import run_sync_operation
 from t_bot.config import Settings
 from t_bot.development_progress import DevelopmentEvent, ProgressCallback, ProgressReporter
 from t_bot.development_supervisor import DevelopmentSupervisor
@@ -498,7 +499,7 @@ class ExtensionTeam:
             finally:
                 temporary.unlink(missing_ok=True)
 
-        await asyncio.to_thread(write)
+        await run_sync_operation(write)
 
     @staticmethod
     def _load(path: Path) -> dict:

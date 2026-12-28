@@ -116,7 +116,7 @@ async def test_own_addressed_command_and_duplicate_update(outbox_adapter, store)
 
 async def test_long_reply_resumes_after_reopening_store(outbox_adapter, store, monkeypatch):
     now = 100.0
-    monkeypatch.setattr("t_bot.telegram.monotonic", lambda: now)
+    monkeypatch.setattr("t_bot.telegram.time", lambda: now)
     text = "а" * 3500 + "б" * 3500 + "✅"
     store.notify(5, text)
     send = outbox_adapter.application.bot.send_message
@@ -199,7 +199,7 @@ async def test_edits_are_not_dispatched_as_new_requests(settings, store, compone
 
 async def test_network_outage_backoff_grows_then_resets(outbox_adapter, store, monkeypatch):
     now = 10.0
-    monkeypatch.setattr("t_bot.telegram.monotonic", lambda: now)
+    monkeypatch.setattr("t_bot.telegram.time", lambda: now)
     store.notify(5, "reply")
     send = outbox_adapter.application.bot.send_message
     send.side_effect = [NetworkError("temporary"), NetworkError("temporary"), None]
@@ -274,10 +274,10 @@ async def test_close_persists_confirmed_chunk_despite_backoff(outbox_adapter, st
 async def test_close_still_shuts_down_on_outbox_storage_error(
     outbox_adapter, store, monkeypatch, caplog
 ):
-    def unavailable():
+    def unavailable(now):
         raise sqlite3.OperationalError("storage details not for logs")
 
-    monkeypatch.setattr(store, "pending_messages", unavailable)
+    monkeypatch.setattr(store, "ready_messages", unavailable)
     outbox_adapter.initialized = True
     outbox_adapter.application.shutdown = AsyncMock()
     await outbox_adapter.close()
@@ -514,3 +514,84 @@ async def test_intake_controls_stay_fast_while_external_command_waits(
 
     assert any("Команду перервано" in row["text"] for row in store.pending_messages())
     bot.send_message.assert_not_awaited()
+
+
+async def test_delayed_chat_does_not_block_other_chats_after_restart(
+    outbox_adapter, store, monkeypatch
+):
+    now = 100.0
+    monkeypatch.setattr("t_bot.telegram.time", lambda: now)
+    store.notify(5, "first")
+    store.notify(5, "second")
+    store.notify(6, "independent")
+    send = outbox_adapter.application.bot.send_message
+    send.side_effect = [NetworkError("offline"), None]
+    await outbox_adapter.flush()
+    assert [call.kwargs["text"] for call in send.await_args_list] == ["first", "independent"]
+    reopened = Store(store.path)
+    try:
+        outbox_adapter.store = reopened
+        send.reset_mock(side_effect=True)
+        await outbox_adapter.flush()
+        send.assert_not_awaited()
+        now += 1
+        await outbox_adapter.flush()
+        assert [call.kwargs["text"] for call in send.await_args_list] == ["first", "second"]
+    finally:
+        outbox_adapter.store = store
+        reopened.close()
+
+
+async def test_delayed_chat_backlog_does_not_consume_next_batch(outbox_adapter, store):
+    for _ in range(25):
+        store.notify(5, "blocked")
+    store.notify(6, "ready")
+    send = outbox_adapter.application.bot.send_message
+    send.side_effect = [NetworkError("offline"), None]
+    await outbox_adapter.flush()
+    await outbox_adapter.flush()
+    assert [call.kwargs["chat_id"] for call in send.await_args_list] == [5, 6]
+
+
+async def test_model_change_retries_without_blocking_and_rolls_back_audit_failure(
+    outbox_adapter, store, monkeypatch
+):
+    monkeypatch.setattr(outbox_adapter.ollama, "require_model", AsyncMock())
+    async with _hold_real_writer_lock(store) as (alive, results):
+        command = asyncio.create_task(outbox_adapter.command("/model first", 1, 5))
+        await asyncio.sleep(0.02)
+        alive.set()
+        await command
+    assert results == [True]
+
+    def reject(*args):
+        raise sqlite3.IntegrityError("audit failed")
+
+    monkeypatch.setattr(store, "audit", reject)
+    with pytest.raises(sqlite3.IntegrityError):
+        await outbox_adapter.command("/model second", 1, 5)
+    assert store.get("model:root") == "first"
+
+
+async def test_build_sends_one_document_and_short_summary(outbox_adapter, components, monkeypatch):
+    import json
+
+    report = {
+        "id": "a" * 32,
+        "user_id": 1,
+        "extension_id": "demo",
+        "stage": "completed",
+        "status": "active",
+        "events": ["дані" * 20000],
+    }
+    await components[1].team.save(report)
+    upload = AsyncMock(return_value=SimpleNamespace(message_id=123))
+    outbox_adapter.application.bot.send_document = upload
+    summary = await outbox_adapter.command("/build " + report["id"], 1, 5)
+    assert "active" in summary and len(chunks(summary)) == 1
+    document = upload.await_args.kwargs["document"]
+    assert document.filename == "report.json"
+    assert json.loads(document.input_file_content) == report
+    monkeypatch.setattr(outbox_adapter.settings, "attachment_max_bytes", 1024)
+    assert "ліміт" in await outbox_adapter.command("/build " + report["id"], 1, 5)
+    upload.assert_awaited_once()

@@ -167,7 +167,7 @@ class AgentRuntime:
         self.basic_tools = BasicTools(
             settings,
             self.tool_user_id,
-            store.audit,
+            store.audit_async,
             self.send_screenshot,
             help_provider=lambda: render_help(r.manifest for r in extensions.records()),
             file_sender=self.send_file,
@@ -247,7 +247,9 @@ class AgentRuntime:
             invocation.build_calls += 1
         elif tool.name not in READ_ONLY_TOOLS:
             invocation.prior_action = True
-        self.store.audit(invocation.user_id, "tool", f"{tool_context.agent_name}:{tool.name}")
+        await self.store.audit_async(
+            invocation.user_id, "tool", f"{tool_context.agent_name}:{tool.name}"
+        )
         logger.info(
             "tool.started",
             extra={
@@ -294,7 +296,11 @@ class AgentRuntime:
         """Restart this bot through its supervisor, preserving sessions. State the reason."""
         invocation = self.authorize_tool()
         try:
-            return {"result": self.restart.request(invocation.user_id, invocation.chat_id, reason)}
+            return {
+                "result": await self.store.retry_write(
+                    lambda: self.restart.request(invocation.user_id, invocation.chat_id, reason)
+                )
+            }
         except BotError as exc:
             return {"error": str(exc)}
 
@@ -306,8 +312,7 @@ class AgentRuntime:
             if agent_id != "root":
                 if self.extensions.get(agent_id).manifest.kind == "tool":
                     raise BotError("Інструмент не має власної моделі.")
-            self.store.set("model:" + agent_id, model)
-            self.store.audit(invocation.user_id, "model", f"{agent_id}:{model}")
+            await self.store.change_model(invocation.user_id, agent_id, model)
             return {"agent": agent_id, "model": model, "effective": "next_message"}
         except BotError as exc:
             return {"error": str(exc)}

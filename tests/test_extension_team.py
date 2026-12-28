@@ -332,6 +332,7 @@ async def test_build_commands_work_without_ollama_and_keep_user_boundary(
         settings, store, runtime.ollama, extensions, Jobs(settings, store, runtime), control
     )
     assert report["id"] in await adapter.command("/builds", 1, 5)
+    adapter.send_file = AsyncMock()
     assert "Offline" in await adapter.command("/build " + report["id"], 1, 5)
     settings.allowed_user_ids = set()
     with pytest.raises(BotError):

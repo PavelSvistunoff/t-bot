@@ -6,6 +6,7 @@ import sys
 from collections.abc import Awaitable, Callable
 from pathlib import Path
 
+from t_bot.blocking_io import run_sync_operation
 from t_bot.config import Settings
 from t_bot.console import Console
 from t_bot.current_time import current_datetime
@@ -19,26 +20,12 @@ from t_bot.web_search import WebSearch
 from t_bot.webpage import WebpageReader
 
 
-async def run_sync_operation[**P, T](
-    operation: Callable[P, T], *args: P.args, **kwargs: P.kwargs
-) -> T:
-    """Retain the coroutine's concurrency slot until blocking work actually stops."""
-    task = asyncio.create_task(asyncio.to_thread(operation, *args, **kwargs))
-    try:
-        return await asyncio.shield(task)
-    except asyncio.CancelledError:
-        # Running threads cannot be cancelled. Finish their bounded operation
-        # before releasing a conversation, but never publish a cancelled result.
-        await asyncio.shield(asyncio.gather(task, return_exceptions=True))
-        raise
-
-
 class BasicTools:
     def __init__(
         self,
         settings: Settings,
         authorize: Callable[[], int],
-        audit: Callable[[int, str, str], None],
+        audit: Callable[[int, str, str], Awaitable[None]],
         screenshot_sender: Callable[[], Awaitable[dict]] | None = None,
         help_provider: Callable[[], str] = render_help,
         file_sender: Callable[[str, bytes], Awaitable[dict]] | None = None,
@@ -136,7 +123,7 @@ class BasicTools:
                         "usage": "Ці модулі вже входять до Python; pip не потрібен.",
                     }
                 raise BotError("Укажіть хоча б одну назву бібліотеки або package==version.")
-            self.audit(user_id, "dependencies.install", ", ".join(packages))
+            await self.audit(user_id, "dependencies.install", ", ".join(packages))
             packages = await self.dependency_installer(packages)
         except (BotError, ValueError) as exc:
             return {"error": str(exc)}
@@ -163,7 +150,7 @@ class BasicTools:
         user_id = self.authorize()
         if self.file_sender is None:
             return {"error": "Надсилання файлів недоступне: Telegram не підключено."}
-        self.audit(user_id, "attachment.read", path[:500])
+        await self.audit(user_id, "attachment.read", path[:500])
         try:
             filename, data = await asyncio.to_thread(
                 self.filesystem.read_attachment, path, self.attachment_max_bytes
@@ -180,12 +167,12 @@ class BasicTools:
         Use for «допомога», «help», or questions about using the bot.
         """
         user_id = self.authorize()
-        self.audit(user_id, "help.read", "")
+        await self.audit(user_id, "help.read", "")
         return {"text": self.help_provider()}
 
     async def _file_operation(self, name: str, path: str, operation: Callable, *args) -> dict:
         user_id = self.authorize()
-        self.audit(user_id, "filesystem." + name, path[:500])
+        await self.audit(user_id, "filesystem." + name, path[:500])
         try:
             return await run_sync_operation(operation, path, *args)
         except BotError as exc:
@@ -233,7 +220,7 @@ class BasicTools:
         query: 1..500 characters. max_results: 1..configured maximum (up to 10).
         """
         user_id = self.authorize()
-        self.audit(user_id, "web.search", "public_search")
+        await self.audit(user_id, "web.search", "public_search")
         try:
             async with self.search_slots:
                 return await run_sync_operation(self.web.search, query, max_results)
@@ -250,7 +237,7 @@ class BasicTools:
         secrets. URL must not contain credentials. No bot token or environment secrets are sent.
         """
         user_id = self.authorize()
-        self.audit(user_id, "web.read", "webpage")
+        await self.audit(user_id, "web.read", "webpage")
         try:
             async with self.search_slots:
                 return await self.webpage.read(url)
@@ -265,7 +252,7 @@ class BasicTools:
         *args,
     ) -> dict:
         user_id = self.authorize()
-        self.audit(user_id, "sqlite." + name, database[:128])
+        await self.audit(user_id, "sqlite." + name, database[:128])
         permitted = self.internal_sqlite_allowed(user_id)
         if self.sqlite.internal_database_key(database) and not permitted:
             return {
@@ -352,7 +339,7 @@ class BasicTools:
         No daemons or interactive prompts. Use restart_bot for restarts and SQLite tools for DBs.
         """
         user_id = self.authorize()
-        self.audit(user_id, "console.run", cwd[:500])
+        await self.audit(user_id, "console.run", cwd[:500])
         try:
             return await self.console.run(command, cwd, timeout_seconds)
         except BotError as exc:
@@ -379,5 +366,5 @@ class BasicTools:
         time (with seconds), IANA timezone, UTC offset and ISO 8601; daylight saving is automatic.
         """
         user_id = self.authorize()
-        self.audit(user_id, "clock.read", self.timezone)
+        await self.audit(user_id, "clock.read", self.timezone)
         return current_datetime(self.timezone)
