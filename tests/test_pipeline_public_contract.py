@@ -305,3 +305,103 @@ async def test_infrastructure_stops_without_model_rework(components, settings, m
     assert counts.count("QA") == 1 and counts.count("Developer") == 1
     assert failed.value.report["last_valid_candidate"]["source"] == GOOD
     assert failed.value.report["tests"] == TESTS
+
+
+def _wrapped_pm_spec(*, explicit_result=True):
+    spec = copy.deepcopy(SPEC)
+    contract = spec["tool_contract"]
+    expected = {"result": 1.0, "error": None}
+    contract["output_schema"]["properties"]["error"] = {"type": ["string", "null"]}
+    contract["example"] = {
+        "input": {"expression": "sin(0) + cos(0)"},
+        "output": expected,
+    }
+    if explicit_result:
+        contract["example_result"] = expected
+    else:
+        contract.pop("example_result")
+    return spec
+
+
+@pytest.mark.parametrize("explicit_result", [True, False])
+def test_pm_repairs_reported_wrapped_example_without_changing_contract(explicit_result):
+    spec = _wrapped_pm_spec(explicit_result=explicit_result)
+    original = copy.deepcopy(spec)
+    schema = RoleStages("Calculate", AsyncMock())._final_spec_schema()
+    parsed = _parse_role_answer("PM", json.dumps(spec), schema)
+    actual = parsed["tool_contract"]
+    assert actual["example"] == {"expression": "sin(0) + cos(0)"}
+    assert actual["example_result"] == {"result": 1.0, "error": None}
+    assert actual["input_schema"] == original["tool_contract"]["input_schema"]
+    assert actual["output_schema"] == original["tool_contract"]["output_schema"]
+    validate_tool_contract(actual)
+    assert spec == original
+
+
+@pytest.mark.parametrize("field", ["input", "output", "conflict", "ref", "null_conflict"])
+def test_pm_does_not_repair_invalid_or_conflicting_example(field):
+    spec = _wrapped_pm_spec()
+    contract = spec["tool_contract"]
+    if field == "input":
+        contract["example"]["input"] = {"expression": 42}
+        match = r"example.input"
+    elif field == "output":
+        contract["example"]["output"] = {"result": "wrong"}
+        match = r"example.output"
+    elif field == "ref":
+        contract["input_schema"]["$ref"] = "https://example.invalid/schema"
+        match = "references"
+    else:
+        contract["example_result"] = None if field == "null_conflict" else {"result": 2}
+        match = "conflicts"
+    with pytest.raises(BotError, match=match):
+        _parse_role_answer(
+            "PM", json.dumps(spec), RoleStages("Calculate", AsyncMock())._final_spec_schema()
+        )
+
+
+def test_pm_does_not_unwrap_legitimate_input_output_payload():
+    spec = _wrapped_pm_spec()
+    contract = spec["tool_contract"]
+    contract["input_schema"] = {
+        "type": "object",
+        "required": ["input", "output"],
+        "properties": {"input": {"type": "object"}, "output": {"type": "object"}},
+        "additionalProperties": False,
+    }
+    parsed = _parse_role_answer(
+        "PM", json.dumps(spec), RoleStages("Calculate", AsyncMock())._final_spec_schema()
+    )
+    assert parsed == spec
+    validate_tool_contract(parsed["tool_contract"])
+
+
+def test_normalized_pm_example_still_requires_caller_owned_input():
+    spec = _wrapped_pm_spec()
+    parsed = _parse_role_answer(
+        "PM", json.dumps(spec), RoleStages("Calculate", AsyncMock())._final_spec_schema()
+    )
+    fixed = {"properties": {"manifest": {"properties": {"example": {"const": {}}}}}}
+    with pytest.raises(BotError, match="caller-owned"):
+        validate_tool_contract(parsed["tool_contract"], fixed)
+
+
+def test_wrapped_numeric_example_accepts_equivalent_json_number():
+    spec = _wrapped_pm_spec()
+    spec["tool_contract"]["example_result"] = {"result": 1, "error": None}
+    parsed = _parse_role_answer(
+        "PM", json.dumps(spec), RoleStages("Calculate", AsyncMock())._final_spec_schema()
+    )
+    assert parsed["tool_contract"]["example_result"] == {"result": 1, "error": None}
+    validate_tool_contract(parsed["tool_contract"])
+
+
+def test_wrapped_example_does_not_equate_numeric_and_boolean_values():
+    spec = _wrapped_pm_spec()
+    contract = spec["tool_contract"]
+    contract["output_schema"]["properties"]["result"] = {"type": ["number", "boolean"]}
+    contract["example_result"] = {"result": True, "error": None}
+    with pytest.raises(BotError, match="conflicts"):
+        _parse_role_answer(
+            "PM", json.dumps(spec), RoleStages("Calculate", AsyncMock())._final_spec_schema()
+        )

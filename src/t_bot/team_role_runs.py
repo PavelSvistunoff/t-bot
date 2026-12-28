@@ -234,7 +234,7 @@ class RoleRunner:
                         },
                     )
                     raise BotError(
-                        f"{role}: зациклення перевірки доказів; три повторні відмови "
+                        f"{role}: зациклення перевірки відповіді; три повторні відмови "
                         f"({failure_key}). Поточні артефакти та звіт збережено."
                     ) from exc
                 if len(models) == 1 and attempt + 1 < attempts:

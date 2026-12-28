@@ -18,6 +18,7 @@ from google.genai import types
 from t_bot.code_quality import QUALITY_RULES
 from t_bot.errors import BotError
 from t_bot.ollama import Ollama
+from t_bot.tool_contract import normalize_pm_example
 
 ROLE_INSTRUCTIONS = {
     "Supervisor": "You coordinate development using host-provided evidence only. "
@@ -176,6 +177,15 @@ def _format_qa_tests(lines: list[str], answer: str) -> str:
 def _parse_role_answer(role: str, answer: str, schema: dict) -> dict:
     try:
         data = json.loads(answer)
+        if (
+            role == "PM"
+            and "tool_contract" in schema.get("required", [])
+            and isinstance(data, dict)
+        ):
+            try:
+                data = normalize_pm_example(data)
+            except BotError as exc:
+                raise RoleOutputError(str(exc), answer) from exc
         contract = (
             schema
             if role != "Developer"
@@ -200,7 +210,7 @@ def _parse_role_answer(role: str, answer: str, schema: dict) -> dict:
             "Поверніть raw Python із правильними відступами й переносами, без Markdown.",
             answer,
         ) from exc
-    except (ValueError, jsonschema.ValidationError) as exc:
+    except (ValueError, jsonschema.ValidationError, jsonschema.SchemaError) as exc:
         detail = str(getattr(exc, "message", exc))[:500]
         raise RoleOutputError(
             f"{role}: некоректний JSON-контракт: {detail}. "

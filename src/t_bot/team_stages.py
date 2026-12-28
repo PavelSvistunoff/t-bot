@@ -10,7 +10,12 @@ from t_bot.code_quality import coverage_schema, qa_criteria
 from t_bot.errors import BotError
 from t_bot.image_quality import image_contract
 from t_bot.team_evidence import EVIDENCE_SCHEMA, validate_analysis
-from t_bot.tool_contract import TOOL_CONTRACT_SCHEMA, bind_tool_schema, validate_tool_contract
+from t_bot.tool_contract import (
+    TOOL_CONTRACT_SCHEMA,
+    bind_tool_schema,
+    fixed_tool_fields,
+    validate_tool_contract,
+)
 
 SPEC_SCHEMA: dict = {
     "type": "object",
@@ -331,11 +336,13 @@ class RoleStages:
                     "analyst_revision": analysis,
                     "tool_contract_instruction": (
                         "For tools finalize tool_contract with exact input/output JSON schemas, "
-                        "safe example payload, expected result (null if nondeterministic), "
+                        "example: the argument object passed directly to invoke; "
+                        "example_result: the returned object, null if nondeterministic. "
+                        "Never wrap the pair in input/output. "
                         "explicit expected behavior and error behavior. "
                         "Preserve user and caller constraints; prefer narrow schemas."
                     ),
-                    "developer_schema": self._developer_schema,
+                    "caller_owned_tool_fields": fixed_tool_fields(self._developer_schema),
                 }
             ),
             self._final_spec_schema(),
@@ -370,6 +377,7 @@ class RoleStages:
                     "user_request": self._request,
                     **self._constraints,
                     "current_spec": final_spec,
+                    "caller_owned_tool_fields": fixed_tool_fields(self._developer_schema),
                     "feedback": feedback,
                 }
             ),
