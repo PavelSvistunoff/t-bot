@@ -112,3 +112,56 @@ async def test_generation_schema_and_validation_share_caller_owned_fields(
         "delivery_tool": "send_file",
     }
     smoke.assert_awaited_once()
+
+
+@pytest.mark.parametrize("kind", ["agent", "subagent"])
+async def test_agent_factory_constraints_survive_web_research_and_qa(kind):
+    import json
+
+    from t_bot.team_stages import RoleStages
+
+    contexts = {}
+
+    async def ask(role, context, schema, phase, **kwargs):
+        contexts[phase] = context
+        if phase == "analyst_plan":
+            return {"queries": ["Google ADK delegation"]}
+        if phase == "qa_write":
+            return {"tests": "import extension"}
+        return {
+            "objective": "Proofread text",
+            "requirements": ["Delegate to editor"],
+            "acceptance_criteria": ["Correct spelling"],
+        }
+
+    research = AsyncMock(return_value=([], [{"text": "Use Azure create_prompt_agent"}]))
+    stages = RoleStages("Proofread text", ask, kind=kind)
+    spec = await stages.prepare_initial_specification("Build factory", research)
+    await stages.write_qa_suite(spec, {}, {}, "")
+    for phase in ("analyst_plan", "analyst_revision", "pm_final", "qa_write"):
+        data = json.loads(contexts[phase].split("\n", 1)[-1])
+        contract = data["host_contract"]
+        assert "Google ADK" in contract and "LiteLlm with Ollama" in contract
+        assert "build_agent(model, api_base)" in contract
+        assert "Azure" not in contract
+
+
+@pytest.mark.parametrize("kind", ["agent", "subagent", "tool"])
+@pytest.mark.parametrize("fixed", [True, False])
+def test_generated_factories_reuse_host_adk_without_dropping_explicit_pins(kind, fixed):
+    from t_bot.extension_generation import GenerationContract
+
+    pins = ["Google_ADK==1.0.0", "litellm==1.0.0", "six==1.17.0"]
+    base = Manifest(
+        id="writer",
+        kind=kind,
+        version=1,
+        description="Writer",
+        example_usage="Proofread",
+        dependencies=pins if fixed else [],
+    )
+    contract = GenerationContract.prepare(
+        base, None, fixed_permissions=False, fixed_dependencies=fixed
+    )
+    candidate = contract.validate_manifest({**base.model_dump(), "dependencies": pins})
+    assert candidate.dependencies == (pins if fixed or kind == "tool" else ["six==1.17.0"])

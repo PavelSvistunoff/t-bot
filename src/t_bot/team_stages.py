@@ -228,7 +228,22 @@ class _RoleCall(Protocol):
 class RoleStages:
     """Build role-specific prompts; the caller owns deadlines, retries and checkpoints."""
 
-    def __init__(self, request: str, ask_role: _RoleCall):
+    def __init__(self, request: str, ask_role: _RoleCall, *, kind: str = "tool"):
+        self._constraints = {}
+        if kind in {"agent", "subagent"}:
+            self._constraints["host_contract"] = (
+                "Binding Google ADK factory contract. Research Google ADK LlmAgent and "
+                "LiteLlm with Ollama. Implement build_agent(model, api_base) returning "
+                "LlmAgent with only name, description, instruction and LiteLlm model. "
+                "The host attaches children and tools by manifest. Express delegation in "
+                "instruction. Do not import child tools, switch frameworks or providers, "
+                "install ADK/LiteLLM, require cloud credentials or execute inference in tests. "
+                "Set dependencies=[] for a standard factory. Validate both model and api_base "
+                "as nonblank strings and raise ValueError otherwise. Test that failure path. "
+                "Check agent.model.model == 'ollama_chat/' + model. LiteLlm has no public "
+                "api_base attribute. Test factory configuration locally. Discard conflicting "
+                "web recommendations."
+            )
         self._request = request
         self._ask = ask_role
 
@@ -242,6 +257,8 @@ class RoleStages:
             "USER REQUEST:\n"
             + self._request
             + "\nHOST CONTRACT AND CONSTRAINTS:\n"
+            + self._constraints.get("host_contract", "")
+            + "\n"
             + developer_context,
             SPEC_SCHEMA,
             "pm_draft",
@@ -249,7 +266,7 @@ class RoleStages:
         plan = await self._ask(
             "Analyst",
             "Plan official documentation searches:\n"
-            + json.dumps({"user_request": self._request, "draft": draft}),
+            + json.dumps({**self._constraints, "user_request": self._request, "draft": draft}),
             QUERY_SCHEMA,
             "analyst_plan",
         )
@@ -265,6 +282,7 @@ class RoleStages:
             json.dumps(
                 {
                     "user_request": self._request,
+                    **self._constraints,
                     "immutable_objective": draft["objective"],
                     "instruction": "Preserve the original objective exactly. Revise only "
                     "implementation details using read sources. Citation repairs do not "
@@ -285,6 +303,7 @@ class RoleStages:
                 {
                     "user_request": self._request,
                     "draft": draft,
+                    **self._constraints,
                     "analyst_revision": analysis,
                 }
             ),
@@ -310,6 +329,7 @@ class RoleStages:
                     "Do not leave the old contradictory example elsewhere. "
                     "Preserve unrelated requirements and return the full task.",
                     "user_request": self._request,
+                    **self._constraints,
                     "current_spec": final_spec,
                     "feedback": feedback,
                 }
@@ -329,6 +349,7 @@ class RoleStages:
                     "spec": final_spec,
                     "implementation": candidate,
                     "feedback": feedback,
+                    **self._constraints,
                     "previous_tests": tests,
                     "checklist": qa_criteria(final_spec),
                     "user_request": self._request,
@@ -394,6 +415,8 @@ class RoleStages:
         return await self._ask(
             "Developer",
             developer_context
+            + "\n"
+            + self._constraints.get("host_contract", "")
             + "\nFINAL TECHNICAL TASK:\n"
             + json.dumps(state.specification)
             + "\nREPOSITORY CLEAN CODE RULES:\n"

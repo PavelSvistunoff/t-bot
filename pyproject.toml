@@ -9,8 +9,8 @@ description = "Telegram bot with Google ADK, Ollama and isolated Python extensio
 readme = "README.md"
 requires-python = ">=3.12,<3.15"
 dependencies = [
-  "google-adk[db]==2.14.1",
-  "litellm==1.109.1",
+  "google-adk[db]==2.17.1",
+  "litellm==1.115.1",
   "python-telegram-bot==22.8",
   "httpx>=0.28,<0.29",
   "pydantic-settings>=2.10,<3",
@@ -27,8 +27,8 @@ dev = [
     "pytest>=8,<10",
     "pytest-asyncio>=1,<2",
     "ruff>=0.12,<1",
-    "mypy>=1.18,<2",
-    "sympy==1.13.0",
+    "mypy>=2.5,<3",
+    "sympy==1.14.0",
     "pillow==13.0.0",
 ]
 

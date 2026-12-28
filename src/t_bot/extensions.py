@@ -387,6 +387,7 @@ class Extensions:
                 request, self.settings.allowed_dependencies, approved=True
             ),
             developer_schema=schema,
+            kind=base.kind,
             validate=validate_candidate,
             execute_tests=self.validation.execute_tests,
             reference_values=reference_values,

@@ -163,6 +163,7 @@ class ExtensionTeam:
         model: str,
         developer_context: str,
         developer_schema: dict,
+        kind: str = "tool",
         validate: Callable[[dict], Awaitable[dict]],
         execute_tests: Callable[[dict, str], Awaitable[dict]],
         progress: ProgressCallback | None = None,
@@ -204,7 +205,7 @@ class ExtensionTeam:
         async def execute_qa_suite(state: RoundState) -> tuple[dict, dict]:
             return await self.rounds.execute_qa_suite(request, state, execute_tests, journal)
 
-        stages = RoleStages(request, ask_role)
+        stages = RoleStages(request, ask_role, kind=kind)
 
         async def gather_evidence(queries: list[str]) -> tuple[list[dict], list[dict]]:
             return await self._research(request, queries, report["id"], reporter, record)
@@ -241,7 +242,7 @@ class ExtensionTeam:
                         state.candidate = {}
                         state.feedback = {}
                     request = approved_spec["objective"]
-                    stages = RoleStages(request, ask_role)
+                    stages = RoleStages(request, ask_role, kind=kind)
                     reviewer = ReviewCoordinator(request, supervisor, role_runner, journal)
                     if approved_context:
                         developer_context = approved_context()

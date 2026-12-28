@@ -3,6 +3,7 @@
 import json
 from dataclasses import dataclass
 
+from t_bot.dependencies import package_name
 from t_bot.errors import BotError
 from t_bot.manifest import Manifest
 
@@ -15,6 +16,10 @@ from google.adk.models.lite_llm import LiteLlm
 
 
 def build_agent(model: str, api_base: str) -> LlmAgent:
+    if not isinstance(model, str) or not model.strip():
+        raise ValueError("Expected a nonempty model")
+    if not isinstance(api_base, str) or not api_base.strip():
+        raise ValueError("Expected a nonempty api_base")
     return LlmAgent(
         name="EXTENSION_ID",
         description="Describe the role",
@@ -96,6 +101,19 @@ class GenerationContract:
 
     def validate_manifest(self, proposal: dict) -> Manifest:
         """Parse the proposal and reject changes to the extension's identity."""
+        pins = proposal.get("dependencies")
+        if (
+            self.base.kind != "tool"
+            and "dependencies" not in self.overrides
+            and isinstance(pins, list)
+        ):
+            # Reuse host factory types even when the generator suggests a second ADK.
+            extras = [
+                pin
+                for pin in pins
+                if not isinstance(pin, str) or package_name(pin) not in {"google-adk", "litellm"}
+            ]
+            proposal = {**proposal, "dependencies": extras}
         candidate = Manifest.model_validate(proposal)
         if any(
             getattr(candidate, name) != getattr(self.base, name) for name in _FIXED_MANIFEST_FIELDS

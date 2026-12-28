@@ -39,7 +39,7 @@ def artifact():
             version=1,
             description="Calculator",
             example_usage="Calculate sqrt(16)",
-            dependencies=["sympy==1.13.0"],
+            dependencies=["sympy==1.14.0"],
             input_schema={
                 "type": "object",
                 "properties": {"text": {"type": "string"}},
@@ -146,7 +146,7 @@ async def test_is_nan_error_is_repaired_before_qa_and_symbolic_tests_pass(compon
     _, extensions, sandbox, _ = components
     research(extensions.team, monkeypatch)
     # Use the pinned dev SymPy in the real worker, replacing only package download.
-    pins = ["sympy==1.13.0"]
+    pins = ["sympy==1.14.0"]
     sandbox.dependency_path(pins).mkdir(parents=True, exist_ok=True)
     monkeypatch.setattr(sandbox, "prepare_dependencies", AsyncMock(return_value=pins))
     counts = {"developer": 0, "qa": 0}
