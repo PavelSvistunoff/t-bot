@@ -67,6 +67,7 @@ class TelegramOutbox:
         # The API may have accepted a chunk even if SQLite could not save its cursor.
         # Retry that write before sending more text in this process.
         await self._persist_outbox_receipt()
+        await self.store.retry_confirmed_audits()
         blocked: set[int] = set()
         for message in self.store.ready_messages(time()):
             if message["chat_id"] in blocked:
@@ -115,6 +116,7 @@ class TelegramOutbox:
             async with asyncio.timeout(5):
                 # Give an already-confirmed chunk one last chance to save, even in backoff.
                 await self._persist_outbox_receipt()
+                await self.store.retry_confirmed_audits()
                 await self.flush()
         except TimeoutError:
             pass  # Undelivered messages remain durable for next startup.

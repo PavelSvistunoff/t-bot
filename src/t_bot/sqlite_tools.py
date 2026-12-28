@@ -91,6 +91,48 @@ def collect_rows(
     return rows, False
 
 
+def _script_statements(sql: str) -> list[str]:
+    """Use SQLite's statement completeness check (including quoted semicolons and triggers)."""
+    statements = []
+    start = 0
+    for index, character in enumerate(sql):
+        if character == ";" and sqlite3.complete_statement(sql[start : index + 1]):
+            statements.append(sql[start : index + 1])
+            start = index + 1
+    if sql[start:].strip():
+        statements.append(sql[start:])
+    return statements
+
+
+def _transaction_keyword(statement: str) -> str:
+    # This is only used to recognize optional outer transaction wrappers;
+    # SQLite's authorizer enforces the actual transaction boundary.
+    return (
+        re.sub(r"--[^\n]*|/\*.*?\*/", " ", statement, flags=re.S)
+        .strip()
+        .rstrip(";")
+        .strip()
+        .upper()
+    )
+
+
+def _atomic_script(sql: str) -> tuple[str, list[str]]:
+    statements = [
+        statement for statement in _script_statements(sql) if _transaction_keyword(statement)
+    ]
+    begin = "BEGIN"
+    if statements and re.fullmatch(
+        r"BEGIN(?:\s+(?:DEFERRED|IMMEDIATE|EXCLUSIVE))?(?:\s+TRANSACTION)?",
+        _transaction_keyword(statements[0]),
+    ):
+        begin = statements.pop(0)
+        if statements and re.fullmatch(
+            r"(?:COMMIT|END)(?:\s+TRANSACTION)?", _transaction_keyword(statements[-1])
+        ):
+            statements.pop()
+    return begin, statements
+
+
 class SQLiteTools:
     def __init__(self, data_dir: Path, database_dir: Path, timeout_seconds: int, max_rows: int):
         self.database_dir = database_dir.resolve()
@@ -340,7 +382,22 @@ class SQLiteTools:
             if read_only:
                 raise BotError("Для session/state дозволене лише читання через execute_sql.")
             before = connection.total_changes
-            connection.executescript(sql)
+            begin, statements = _atomic_script(sql)
+            connection.execute(begin)
+            authorizer = self._authorizer(False)
+
+            def guarded(action, first, second, database, source):
+                # Only the host can commit or roll back the outer transaction.
+                if action == sqlite3.SQLITE_TRANSACTION:
+                    return sqlite3.SQLITE_DENY
+                return authorizer(action, first, second, database, source)
+
+            connection.set_authorizer(guarded)
+            try:
+                for statement in statements:
+                    connection.execute(statement).close()
+            finally:
+                connection.set_authorizer(authorizer)
             connection.commit()
             changes = connection.total_changes - before
         return {

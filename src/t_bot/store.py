@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import logging
 import sqlite3
 import time
 from collections.abc import Callable, Iterator
@@ -10,6 +11,7 @@ from pathlib import Path
 from typing import Any, TypedDict, cast
 
 _SQLITE_RETRY_DELAYS_SECONDS = (0.05, 0.15)
+logger = logging.getLogger(__name__)
 
 
 def is_sqlite_locked(error: sqlite3.OperationalError) -> bool:
@@ -33,6 +35,8 @@ class Store:
         self.connection = sqlite3.connect(path, timeout=10)
         self.connection.row_factory = sqlite3.Row
         self.transaction_depth = 0
+        self.pending_confirmed_audits: dict[tuple[int, str, str], None] = {}
+        self.confirmed_audit_lock = asyncio.Lock()
         self.connection.executescript("""
             PRAGMA journal_mode=WAL;
             PRAGMA foreign_keys=ON;
@@ -146,8 +150,42 @@ class Store:
 
         await self.write_transaction(commit)
 
-    async def audit_async(self, user_id: int, action: str, details: str) -> None:
-        await self.retry_write(lambda: self.audit(user_id, action, details))
+    async def audit_async(
+        self, user_id: int, action: str, details: str, *, once: bool = False
+    ) -> None:
+        operation = self.audit_once if once else self.audit
+        await self.retry_write(lambda: operation(user_id, action, details))
+
+    async def audit_confirmed_delivery(
+        self, user_id: int, action: str, chat_id: int, message_id: int
+    ) -> bool:
+        """Persist only the audit receipt after Telegram has confirmed delivery."""
+        receipt = (user_id, action, f"{chat_id}:{message_id}")
+        self.pending_confirmed_audits[receipt] = None
+        return await self._persist_confirmed_audit(receipt)
+
+    async def _persist_confirmed_audit(
+        self, receipt: tuple[int, str, str], *, log_failure: bool = True
+    ) -> bool:
+        async with self.confirmed_audit_lock:
+            if receipt not in self.pending_confirmed_audits:
+                return True
+            try:
+                await self.audit_async(*receipt, once=True)
+            except (sqlite3.Error, OSError) as exc:
+                if log_failure:
+                    logger.warning(
+                        "telegram.confirmed_audit_pending", extra={"error_type": type(exc).__name__}
+                    )
+                return False
+            self.pending_confirmed_audits.pop(receipt, None)
+            return True
+
+    async def retry_confirmed_audits(self) -> None:
+        # Never replay any Telegram API operation to repair an audit record.
+        for receipt in tuple(self.pending_confirmed_audits):
+            if not await self._persist_confirmed_audit(receipt, log_failure=False):
+                break
 
     def claim_update(self, update_id: int) -> bool:
         with self.transaction() as db:
@@ -284,6 +322,15 @@ class Store:
             db.execute(
                 "INSERT INTO audit(created,user_id,action,details) VALUES (?,?,?,?)",
                 (time.time(), user_id, action, details),
+            )
+
+    def audit_once(self, user_id: int, action: str, details: str) -> None:
+        """Insert one audit receipt for the same confirmed operation."""
+        with self.transaction() as db:
+            db.execute(
+                "INSERT INTO audit(created,user_id,action,details) SELECT ?,?,?,? "
+                "WHERE NOT EXISTS (SELECT 1 FROM audit WHERE user_id=? AND action=? AND details=?)",
+                (time.time(), user_id, action, details, user_id, action, details),
             )
 
     def backup(self, destination: Path) -> None:

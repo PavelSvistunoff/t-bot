@@ -323,8 +323,9 @@ class BasicTools:
     async def execute_sql_script(self, database: str, sql: str) -> dict:
         """Execute a multi-statement SQL script on a USER database; state/session are rejected.
 
-        Supports explicit BEGIN/COMMIT for an atomic script. Without BEGIN, earlier statements
-        can remain committed if a later statement fails. Returns change count, not SELECT rows.
+        All statements run in one atomic transaction. An optional outer BEGIN/COMMIT is
+        supported; embedded transaction commits are rejected. Use execute_sql for VACUUM.
+        Returns change count, not SELECT rows.
         """
         return await self._database_operation(
             "script", database, self.sqlite.execute_sql_script, database, sql

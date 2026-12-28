@@ -152,7 +152,9 @@ class TelegramAdapter:
                 "Не вдалося підтвердити надсилання файлу. Перевірте чат і з’єднання; "
                 "запит автоматично не повторюється."
             ) from exc
-        await self.store.audit_async(user_id, "attachment.sent", str(chat_id))
+        audited = await self.store.audit_confirmed_delivery(
+            user_id, "attachment.sent", chat_id, message.message_id
+        )
         return {
             "status": "sent",
             "chat_id": chat_id,
@@ -160,6 +162,7 @@ class TelegramAdapter:
             "filename": filename,
             "size_bytes": len(data),
             "delivery": "document",
+            **({} if audited else {"audit_pending": True}),
         }
 
     async def _send_screen_image(self, image: ScreenImage, chat_id: int) -> tuple[Message, str]:
@@ -199,7 +202,9 @@ class TelegramAdapter:
                     "Не вдалося підтвердити надсилання скріншота. Перевірте чат і з’єднання; "
                     "запит автоматично не повторюється."
                 ) from exc
-            await self.store.audit_async(user_id, "screenshot.sent", str(chat_id))
+            audited = await self.store.audit_confirmed_delivery(
+                user_id, "screenshot.sent", chat_id, message.message_id
+            )
             return {
                 "status": "sent",
                 "chat_id": chat_id,
@@ -207,6 +212,7 @@ class TelegramAdapter:
                 "delivery": delivery,
                 "width": image.width,
                 "height": image.height,
+                **({} if audited else {"audit_pending": True}),
             }
 
     async def receive_document(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -418,12 +424,14 @@ class TelegramAdapter:
         return self.restart.request(user_id, chat_id, "Telegram /restart")
 
     async def _list_build_reports(self, user_id: int) -> str:
+        await self.extensions.team.history.retry_pending_activations()
         reports = await asyncio.to_thread(self.extensions.team.reports, user_id)
         return json.dumps(reports, ensure_ascii=False, indent=2) if reports else "Конвеєрів немає."
 
     async def _read_build_report(self, args: list[str], user_id: int, chat_id: int) -> str:
         if len(args) != 1:
             raise BotError("/build BUILD_ID")
+        await self.extensions.team.history.retry_pending_activations()
         report = await asyncio.to_thread(self.extensions.team.report, args[0], user_id)
         data = await asyncio.to_thread(
             lambda: json.dumps(report, ensure_ascii=False, indent=2).encode("utf-8")
@@ -435,6 +443,8 @@ class TelegramAdapter:
         )
         if report.get("error"):
             summary += "\n" + str(report["error"])[:500]
+        if report.get("report_pending"):
+            summary += "\nАктивацію підтверджено; запис звіту очікує повторної спроби."
         if len(data) > self.settings.attachment_max_bytes:
             return summary + "\nЗвіт перевищує ліміт вкладення. Файл збережено у team_runs."
         try:

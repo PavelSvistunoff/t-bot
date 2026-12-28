@@ -21,6 +21,7 @@ class BuildReports:
     def __init__(self, settings: Settings):
         self.settings = settings
         self.directory = settings.data_dir / "team_runs"
+        self.pending_activations: dict[str, dict] = {}
 
     async def save(self, report: dict) -> None:
         snapshot = copy.deepcopy(report)
@@ -40,6 +41,27 @@ class BuildReports:
                 temporary.unlink(missing_ok=True)
 
         await run_sync_operation(write)
+
+    async def save_activation(self, report: dict) -> bool:
+        """The registry is already committed; report failures must not undo that fact."""
+        snapshot = copy.deepcopy(report)
+        build_id = snapshot["id"]
+        self.pending_activations[build_id] = snapshot
+        try:
+            await self.save(snapshot)
+        except (OSError, BotError) as exc:
+            logger.warning(
+                "team_report.activation_pending", extra={"error_type": type(exc).__name__}
+            )
+            return False
+        self.pending_activations.pop(build_id, None)
+        return True
+
+    async def retry_pending_activations(self) -> None:
+        """Retry only the idempotent report writes; never install again."""
+        for report in tuple(self.pending_activations.values()):
+            if not await self.save_activation(report):
+                break
 
     @staticmethod
     def _load(path: Path) -> dict:
@@ -64,9 +86,14 @@ class BuildReports:
 
     def reports(self, user_id: int) -> list[dict]:
         self.settings.authorize(user_id)
-        if not self.directory.exists():
-            return []
-        reports = []
+        pending = self.pending_activations.copy()
+        reports = [
+            {**self._summary(data), "report_pending": True}
+            for data in reversed(tuple(pending.values()))
+            if data["user_id"] == user_id
+        ][:20]
+        if not self.directory.exists() or len(reports) == 20:
+            return reports
         candidates = []
         for path in self.directory.glob("*/report.json"):
             try:
@@ -74,27 +101,35 @@ class BuildReports:
             except OSError:
                 logger.warning("team_report.unreadable")
         for _, path in sorted(candidates, reverse=True):
+            if path.parent.name in pending:
+                continue
             try:
                 data = self._load(path)
             except BotError:
                 logger.warning("team_report.unreadable")
                 continue
             if data["user_id"] == user_id:
-                reports.append(
-                    {k: data.get(k) for k in ("id", "extension_id", "status", "stage", "error")}
-                )
+                reports.append(self._summary(data))
                 if len(reports) == 20:
                     break
         return reports
+
+    @staticmethod
+    def _summary(data: dict) -> dict:
+        return {k: data.get(k) for k in ("id", "extension_id", "status", "stage", "error")}
 
     def report(self, build_id: str, user_id: int) -> dict:
         self.settings.authorize(user_id)
         if len(build_id) != 32 or any(c not in "0123456789abcdef" for c in build_id):
             raise BotError("Некоректний ID конвеєра.")
-        path = self.directory / build_id / "report.json"
-        if not path.is_file():
-            raise BotError("Конвеєр не знайдено.")
-        report = self._load(path)
+        pending = self.pending_activations.get(build_id)
+        if pending is not None:
+            report = {**copy.deepcopy(pending), "report_pending": True}
+        else:
+            path = self.directory / build_id / "report.json"
+            if not path.is_file():
+                raise BotError("Конвеєр не знайдено.")
+            report = self._load(path)
         if report["user_id"] != user_id:
             raise BotError("Доступ до конвеєра заборонено.")
         return report

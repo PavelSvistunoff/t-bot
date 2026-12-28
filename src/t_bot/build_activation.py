@@ -35,6 +35,8 @@ class BuildActivation:
         """Install the approved candidate and record the outcome on the same build."""
         build_id = build["team_run_id"]
         generated = build["candidate"]
+        # Capture the existing report before publication, while failure is still harmless.
+        report = self.history.report(build_id, user_id)
         reporter.emit(DevelopmentEvent("activation", "started", build_id))
         try:
             record = await reporter.wait(
@@ -44,7 +46,6 @@ class BuildActivation:
                 DevelopmentEvent("activation", "running", build_id),
             )
         except asyncio.CancelledError:
-            report = self.history.report(build_id, user_id)
             digest = hashlib.sha256(generated["source"].encode()).hexdigest()
             published = next(
                 (
@@ -64,18 +65,17 @@ class BuildActivation:
                 reporter.emit(DevelopmentEvent("activation", "cancelled", build_id))
             raise
         except (BotError, ValueError, OSError) as exc:
-            report = self.history.report(build_id, user_id)
             report.update(status="failed", stage="activation", error=str(exc)[-2000:])
             await self.history.save(report)
             reporter.emit(DevelopmentEvent("activation", "failed", build_id))
             raise TeamFailure(report) from exc
-        report = self.history.report(build_id, user_id)
-        await self._record_activation(report, record, generated, reporter)
+        if not await self._record_activation(report, record, generated, reporter):
+            build["report_pending"] = True
         return record
 
     async def _record_activation(
         self, report: dict, record: ExtensionRecord, generated: dict, reporter: ProgressReporter
-    ) -> None:
+    ) -> bool:
         build_id = report["id"]
         report.update(
             status="active",
@@ -83,12 +83,9 @@ class BuildActivation:
             version=record.manifest.version,
             candidate={**generated, "manifest": record.manifest.model_dump()},
         )
-        await self.history.save(report)
-        reporter.emit(
-            DevelopmentEvent(
-                "activation",
-                "completed",
-                build_id,
-                detail=f"Активовано версію {record.manifest.version}.",
-            )
-        )
+        saved = await self.history.save_activation(report)
+        detail = f"Активовано версію {record.manifest.version}."
+        if not saved:
+            detail += " Збереження звіту очікує повторної спроби."
+        reporter.emit(DevelopmentEvent("activation", "completed", build_id, detail=detail))
+        return saved

@@ -274,6 +274,7 @@ class Extensions:
     ) -> dict:
         """Build through the team and persist failures even before planning can begin."""
         self.settings.authorize(user_id)
+        await self.team.history.retry_pending_activations()
         reporter = ProgressReporter(progress)
         reporter.emit(DevelopmentEvent("preparation", "started"))
         try:
@@ -408,6 +409,7 @@ class Extensions:
             "review": build["review"],
             "input_from": contract.input_from,
             "pipeline": contract.composition(candidate.id),
+            **({"report_pending": True} if build.get("report_pending") else {}),
         }
 
     def _resolve_input_producer(
