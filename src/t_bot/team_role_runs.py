@@ -4,7 +4,7 @@ from collections.abc import Awaitable, Callable
 
 from t_bot.config import Settings
 from t_bot.development_progress import DevelopmentEvent, ProgressReporter
-from t_bot.errors import BotError
+from t_bot.errors import BotError, QaRepairConflict
 from t_bot.team_agents import RoleAgents
 from t_bot.team_evidence import EvidenceError
 
@@ -178,6 +178,7 @@ class RoleRunner:
         max_attempts: int | None = None,
     ) -> dict:
         errors: list[str] = []
+        failure_type: type[BotError] = BotError
         failure_counts: dict[str, int] = {}
         attempts = (
             min(self.settings.extension_team_stage_attempts, 3)
@@ -217,7 +218,15 @@ class RoleRunner:
                     await check(result)
                 if phase == "analyst_revision":
                     await self.journal.record(
-                        "AnalystEvidence", {"source_checks": result["source_checks"]}
+                        "AnalystEvidence",
+                        {
+                            "source_checks": result["source_checks"],
+                            **(
+                                {"unconfirmed_source_checks": result["unconfirmed_source_checks"]}
+                                if "unconfirmed_source_checks" in result
+                                else {}
+                            ),
+                        },
                     )
                 self.journal.reporter.emit(
                     DevelopmentEvent(
@@ -238,6 +247,7 @@ class RoleRunner:
                     )
                 )
                 errors.append(str(exc)[:1000] or type(exc).__name__)
+                failure_type = QaRepairConflict if isinstance(exc, QaRepairConflict) else BotError
                 await self.journal.record(
                     role,
                     {
@@ -257,10 +267,10 @@ class RoleRunner:
                             "attempts": attempt + 1,
                         },
                     )
-                    raise BotError(
+                    raise failure_type(
                         f"{role}: зациклення перевірки відповіді; три повторні відмови "
                         f"({failure_key}). Поточні артефакти та звіт збережено."
                     ) from exc
                 if len(models) == 1 and attempt + 1 < attempts:
                     models.extend(await self._discover_alternatives())
-        raise BotError(f"{role}: усі спроби завершилися помилкою. {errors[-1]}")
+        raise failure_type(f"{role}: усі спроби завершилися помилкою. {errors[-1]}")

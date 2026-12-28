@@ -8,6 +8,7 @@ import textwrap
 
 from t_bot.errors import BotError
 from t_bot.qa_preservation import ExecutedSuite
+from t_bot.qa_repair import RepairContract
 
 MAX_TEST_METHODS = 100
 MAX_TEST_BYTES = 32_000
@@ -112,12 +113,19 @@ class QaSuiteDraft:
     """Зберігає коректні методи тільки в межах одного запиту на написання тестів."""
 
     def __init__(
-        self, *, kind: str = "tool", previous: str = "", execution: dict | None = None
+        self,
+        *,
+        kind: str = "tool",
+        previous: str = "",
+        execution: dict | None = None,
+        approved_contract: dict | None = None,
     ) -> None:
         entrypoint = "build_agent" if kind in {"agent", "subagent"} else "invoke"
         self.header = _HEADER.format(entrypoint=entrypoint)
         self.schema: dict = copy.deepcopy(QA_SCHEMA)
-        self.executed = ExecutedSuite(previous, execution or {})
+        self.executed = ExecutedSuite(
+            previous, execution or {}, RepairContract(entrypoint, approved_contract or {})
+        )
         self.methods = self.executed.methods.copy()
         if self.executed.failed:
             self._restrict_names(list(self.executed.failed))
@@ -158,16 +166,7 @@ class QaSuiteDraft:
 
     def _assemble(self, cases: list[dict]) -> str:
         replacements = {case["name"]: _render_method(case["name"], case["body"]) for case in cases}
-        if len(replacements) != len(cases):
-            raise BotError("QA: кожен тест повинен мати унікальне ім’я.")
-        if self.failures and replacements.keys() != self.pending:
-            raise BotError("QA: поверни рівно одну заміну для кожного пошкодженого методу.")
-        if (
-            not self.failures
-            and self.executed.failed
-            and replacements.keys() != self.executed.failed.keys()
-        ):
-            raise BotError("QA: виправ усі й лише методи з failed_lines.")
+        self._check_replacements(replacements, len(cases))
         methods = {**self.methods, **replacements}
         source = self.header + "\n".join(methods.values())
         if len(source.encode()) > MAX_TEST_BYTES:
@@ -187,6 +186,18 @@ class QaSuiteDraft:
             self._request_repairs(methods, failures)
         _validate_source(source)
         return source
+
+    def _check_replacements(self, replacements: dict[str, str], count: int) -> None:
+        if len(replacements) != count:
+            raise BotError("QA: кожен тест повинен мати унікальне ім’я.")
+        if self.failures and replacements.keys() != self.pending:
+            raise BotError("QA: поверни рівно одну заміну для кожного пошкодженого методу.")
+        if (
+            not self.failures
+            and self.executed.failed
+            and replacements.keys() != self.executed.failed.keys()
+        ):
+            raise BotError("QA: виправ усі й лише методи з failed_lines.")
 
     def _request_repairs(self, methods: dict[str, str], failures: list[dict]) -> None:
         self.methods = methods

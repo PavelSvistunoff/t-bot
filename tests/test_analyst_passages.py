@@ -196,3 +196,69 @@ async def test_local_identifier_is_only_a_hint_with_matching_namespace():
         await recovery.check(
             {"source_checks": [{**item, "evidence_id": local["local_hints"][0]} for item in checks]}
         )
+
+
+async def test_repair_cannot_replace_disputed_claim_with_different_supported_topic():
+    from t_bot.analyst_recovery import UNCONFIRMED, AnalystRecovery
+    from t_bot.team_stages import ANALYSIS_SCHEMA
+
+    page = {
+        "url": "https://example.org/storage",
+        "text": "Use storage.open to open the database. Use storage.flush to persist.",
+    }
+    passages = [
+        {
+            "url": page["url"],
+            "quote": "Use storage.open to open the database.",
+            "evidence_id": "P1",
+        },
+        {"url": page["url"], "quote": "Use storage.flush to persist.", "evidence_id": "P2"},
+    ]
+    recovery = AnalystRecovery([page], passages, SPEC["objective"], ANALYSIS_SCHEMA)
+    open_check = {"conclusion": "Use storage.open", "evidence_id": "P1"}
+    flush_check = {"conclusion": "Use storage.flush", "evidence_id": "P1"}
+    with pytest.raises(EvidenceError):
+        await recovery.check({**SPEC, "source_checks": [open_check, flush_check]})
+    # The replacement is independently supported, but it is not the same claim.
+    with pytest.raises(EvidenceError, match="змінив тему"):
+        await recovery.check({"source_checks": [open_check]})
+    assert UNCONFIRMED in recovery.check_schema["items"]["properties"]["evidence_id"]["enum"]
+    repaired = {"source_checks": [{**flush_check, "evidence_id": "P2"}]}
+    await recovery.check(repaired)
+    assert [check["conclusion"] for check in repaired["source_checks"]] == [
+        "Use storage.open",
+        "Use storage.flush",
+    ]
+
+
+async def test_unconfirmed_claim_is_kept_separate_from_real_evidence():
+    from t_bot.analyst_recovery import UNCONFIRMED, AnalystRecovery
+    from t_bot.team_stages import ANALYSIS_SCHEMA
+
+    page = {"url": "https://example.org/storage", "text": "Use storage.open."}
+    passages = [{"url": page["url"], "quote": page["text"], "evidence_id": "P1"}]
+    good = {"conclusion": "Use storage.open", "evidence_id": "P1"}
+    bad = {"conclusion": "Use storage.flush", "evidence_id": "P1"}
+    recovery = AnalystRecovery([page], passages, SPEC["objective"], ANALYSIS_SCHEMA)
+    with pytest.raises(EvidenceError):
+        await recovery.check({**SPEC, "source_checks": [good, bad]})
+    answer = {"source_checks": [{**bad, "evidence_id": UNCONFIRMED}]}
+    await recovery.check(answer)
+    assert answer["source_checks"] == [{**good, **passages[0]}]
+    assert answer["unconfirmed_source_checks"] == [
+        {"claim_id": 2, "conclusion": bad["conclusion"], "status": "unconfirmed"}
+    ]
+
+
+async def test_all_unconfirmed_is_not_a_successful_research_result():
+    from t_bot.analyst_recovery import UNCONFIRMED, AnalystRecovery
+    from t_bot.team_stages import ANALYSIS_SCHEMA
+
+    page = {"url": "https://example.org/storage", "text": "Use storage.open."}
+    passages = [{"url": page["url"], "quote": page["text"], "evidence_id": "P1"}]
+    bad = {"conclusion": "Use storage.flush", "evidence_id": "P1"}
+    recovery = AnalystRecovery([page], passages, SPEC["objective"], ANALYSIS_SCHEMA)
+    with pytest.raises(EvidenceError):
+        await recovery.check({**SPEC, "source_checks": [bad]})
+    with pytest.raises(EvidenceError):
+        await recovery.check({"source_checks": [{**bad, "evidence_id": UNCONFIRMED}]})

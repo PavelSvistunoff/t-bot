@@ -79,19 +79,27 @@ class _QaResult(unittest.TextTestResult):
         self.code_errors = 0
         self.test_errors = 0
         self.failed_lines: dict[str, list[int]] = {}
+        self.qa_call_errors: dict[str, list[int]] = {}
 
-    def _record_failure_site(self, error) -> None:
+    def _record_failure_site(self, error, *, call_error: bool = False) -> None:
         test_file = str(Path(self.extension_file).with_name("tests.py"))
         for frame in traceback.extract_tb(error[2]):
             if frame.filename == test_file and frame.name.startswith("test_") and frame.lineno:
                 lines = self.failed_lines.setdefault(frame.name, [])
                 if frame.lineno not in lines:
                     lines.append(frame.lineno)
+                if call_error:
+                    sites = self.qa_call_errors.setdefault(frame.name, [])
+                    if frame.lineno not in sites:
+                        sites.append(frame.lineno)
                 return
 
     def addSubTest(self, test, subtest, err):
         if err is not None:
-            self._record_failure_site(err)
+            call_error = err[0] is TypeError and not self._has_extension_frame(err)
+            self._record_failure_site(err, call_error=call_error)
+            if call_error:
+                self.test_errors += 1
         super().addSubTest(test, subtest, err)
 
     def _has_extension_frame(self, error) -> bool:
@@ -100,8 +108,9 @@ class _QaResult(unittest.TextTestResult):
         )
 
     def addError(self, test, err):
-        self._record_failure_site(err)
-        if self._has_extension_frame(err):
+        in_extension = self._has_extension_frame(err)
+        self._record_failure_site(err, call_error=not in_extension and err[0] is TypeError)
+        if in_extension:
             # A failure-path exception may be valid behavior with a wrong QA oracle.
             if ".test_failure_" not in test.id():
                 self.code_errors += 1
@@ -190,6 +199,7 @@ def run_tests(directory: str) -> dict:
         "tests_run": result.testsRun,
         "test_ids": identifiers if complete else [],
         "failed_lines": result.failed_lines,
+        "qa_call_errors": result.qa_call_errors,
         "coverage": coverage,
         "failures": [text[-4000:] for _, text in result.failures[:10]],
         "errors": [text[-4000:] for _, text in result.errors[:10]],

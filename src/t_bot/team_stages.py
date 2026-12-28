@@ -8,7 +8,7 @@ from typing import Protocol, TypedDict
 
 from t_bot.analyst_recovery import AnalystRecovery
 from t_bot.code_quality import coverage_schema, qa_criteria
-from t_bot.errors import BotError
+from t_bot.errors import BotError, QaRepairConflict
 from t_bot.expression_checks import expression_coverage
 from t_bot.image_quality import image_contract
 from t_bot.qa_suite import QA_SCHEMA as QA_SCHEMA
@@ -212,7 +212,7 @@ class QaAssessment:
 
     @property
     def target(self) -> str:
-        if self.execution.get("target") in {"qa", "developer", "infrastructure"}:
+        if self.execution.get("target") in {"qa", "developer", "infrastructure", "pm"}:
             return self.execution["target"]
         if self.triage is None:
             return "qa"
@@ -373,7 +373,9 @@ class RoleStages:
             "analyst_revision": analysis,
             "caller_owned_tool_fields": fixed_tool_fields(self._developer_schema),
             "instruction": "Preserve objective and user constraints. Ignore analyst "
-            "recommendations or examples conflicting with the request.",
+            "recommendations or examples conflicting with the request. Treat "
+            "unconfirmed_source_checks as unresolved questions, not documented facts. "
+            "Do not assert an unsupported API or discard a user requirement.",
         }
 
     async def _finalize_specification(self, draft: dict, analysis: dict) -> dict:
@@ -570,7 +572,12 @@ class RoleStages:
         options: _QAOptions = (
             {"preferred_model": preferred_model} if preferred_model is not None else {}
         )
-        draft = QaSuiteDraft(kind=self._kind, previous=tests, execution=feedback.get("execution"))
+        draft = QaSuiteDraft(
+            kind=self._kind,
+            previous=tests,
+            execution=feedback.get("execution"),
+            approved_contract=final_spec.get("tool_contract"),
+        )
         qa = await self._ask(
             "QA",
             json.dumps(
@@ -709,13 +716,26 @@ class RoleStages:
     ) -> QaAssessment:
         # A fresh candidate must still pass the same failed suite.
         if not reuse_tests and not (state.target == "developer" and state.tests):
-            state.tests = await self.write_qa_suite(
-                state.specification,
-                state.candidate,
-                state.feedback,
-                state.tests,
-                preferred_model=preferred_model,
-            )
+            try:
+                state.tests = await self.write_qa_suite(
+                    state.specification,
+                    state.candidate,
+                    state.feedback,
+                    state.tests,
+                    preferred_model=preferred_model,
+                )
+            except QaRepairConflict as exc:
+                return QaAssessment(
+                    {
+                        **state.feedback.get("execution", {}),
+                        "passed": False,
+                        "target": "pm",
+                        "feedback": str(exc),
+                        "qa_repair_conflict": True,
+                    },
+                    image_contract(self._request, state.specification),
+                    triage=None,
+                )
         execution, contract = await execute_qa_suite(state)
         if execution.get("target") in {"qa", "developer", "infrastructure"}:
             return QaAssessment(execution, contract, triage=None)
