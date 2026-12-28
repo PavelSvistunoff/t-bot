@@ -294,9 +294,12 @@ class ExtensionTeam:
                         state, review_spec, deadline, user_id, developer_schema, journal
                     )
                     request = approved_spec["objective"]
-                    stages = RoleStages(request, ask_role, kind=kind)
+                    # Keep the original user's intent alongside the approved, editable spec.
+                    stages = RoleStages(report["request"], ask_role, kind=kind)
                     stages.set_developer_schema(developer_schema)
-                    reviewer = ReviewCoordinator(request, supervisor, role_runner, journal)
+                    reviewer = ReviewCoordinator(
+                        report["request"], supervisor, role_runner, journal
+                    )
                     developer_context = (
                         approved_context() if approved_context else developer_context
                     )
@@ -321,7 +324,11 @@ class ExtensionTeam:
                         continue
 
                 qa = await stages.assess_qa(
-                    state, execute_qa_suite, reuse_tests=round_plan.reuse_tests
+                    state,
+                    execute_qa_suite,
+                    reuse_tests=round_plan.reuse_tests,
+                    preferred_model=round_plan.qa_model,
+                    failed_triage_model=round_plan.qa_triage_model,
                 )
                 approved = await self.rounds.complete_qa_round(
                     state, qa, round_plan.number, supervisor, reviewer, journal

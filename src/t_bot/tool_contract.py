@@ -1,7 +1,9 @@
 """The PM-owned public tool interface, fixed for an approved specification."""
 
 import copy
+import json
 import math
+import re
 
 import jsonschema
 
@@ -51,6 +53,75 @@ def _tool_validator(schema: dict):
     if schema.get("type") != "object":
         raise ValueError("Tool schema must describe an object")
     return validator(schema)
+
+
+_SCHEMA_HEADING = re.compile(
+    r"(?im)^\s*(?:[-#]+[ \t]+)?\*{0,2}(input|output)[ \t]+schema[ \t]*:"
+    r"\*{0,2}[ \t]*"
+)
+
+
+def _unique_json_object(pairs: list[tuple[str, object]]) -> dict:
+    result: dict = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError(f"Duplicate JSON field: {key}")
+        result[key] = value
+    return result
+
+
+def explicit_tool_schemas(*requests: str) -> dict:
+    """Read formal JSON Schema declarations verbatim; ignore informal field shorthand."""
+    fields: dict = {}
+    for request in requests:
+        for match in _SCHEMA_HEADING.finditer(request):
+            tail = request[match.end() :].lstrip()
+            tail = re.sub(r"^```(?:json)?[ \t]*\n", "", tail, count=1, flags=re.I)
+            if not tail.startswith("{"):
+                continue
+            try:
+                schema, _ = json.JSONDecoder(object_pairs_hook=_unique_json_object).raw_decode(tail)
+            except (ValueError, RecursionError) as exc:
+                raise BotError("Явна декларація схеми має некоректний JSON.") from exc
+            if not isinstance(schema, dict) or "type" not in schema:
+                continue
+            try:
+                _tool_validator(schema)
+            except (ValueError, jsonschema.SchemaError) as exc:
+                raise BotError(f"Некоректна явна JSON Schema: {str(exc)[:500]}") from exc
+            field = match.group(1).casefold() + "_schema"
+            if field in fields and not _same_json_value(fields[field], schema):
+                raise BotError(f"Суперечливі явні декларації {field}.")
+            fields[field] = schema
+    return fields
+
+
+def _check_nonempty_example_schema(schema: dict, value: object, name: str) -> None:
+    """An unconstrained object must be an explicit decision, not a truncated PM schema."""
+    declared = any(
+        schema.get(field)
+        for field in (
+            "properties",
+            "patternProperties",
+            "oneOf",
+            "anyOf",
+            "allOf",
+            "dependentSchemas",
+        )
+    )
+    dynamic = any(
+        field in schema
+        for field in (
+            "additionalProperties",
+            "unevaluatedProperties",
+            "if",
+            "propertyNames",
+        )
+    )
+    if isinstance(value, dict) and value and not (declared or dynamic):
+        raise ValueError(
+            f"{name} has named example fields but no declared properties or dynamic policy"
+        )
 
 
 def _validate_example(validator, value: object, field: str) -> None:
@@ -115,9 +186,18 @@ def validate_tool_contract(contract: dict, developer_schema: dict | None = None)
         input_validator = _tool_validator(contract["input_schema"])
         output_validator = _tool_validator(contract["output_schema"])
         _validate_example(input_validator, contract["example"], "example")
+        fixed = fixed_tool_fields(developer_schema or {})
+        if "input_schema" not in fixed:
+            _check_nonempty_example_schema(
+                contract["input_schema"], contract["example"], "input_schema"
+            )
         if contract["example_result"] is not None:
             _validate_example(output_validator, contract["example_result"], "example_result")
-        for name, value in fixed_tool_fields(developer_schema or {}).items():
+            if "output_schema" not in fixed:
+                _check_nonempty_example_schema(
+                    contract["output_schema"], contract["example_result"], "output_schema"
+                )
+        for name, value in fixed.items():
             if not _same_json_value(value, contract[name]):
                 raise ValueError(f"{name} differs from the caller-owned contract")
     except (ValueError, jsonschema.ValidationError, jsonschema.SchemaError) as exc:

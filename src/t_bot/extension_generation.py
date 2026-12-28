@@ -66,6 +66,18 @@ class GenerationContract:
             denied=denied_all,
         )
 
+    def with_explicit_schemas(self, fields: dict) -> "GenerationContract":
+        if not fields:
+            return self
+        if self.base.kind != "tool":
+            raise BotError("Явні схеми invoke підтримуються лише для Python-інструментів.")
+        for name, schema in fields.items():
+            if name in self.overrides and self.overrides[name] != schema:
+                raise BotError(f"Явна {name} суперечить фіксованому контракту викликача.")
+        return replace(
+            self, base=self.base.model_copy(update=fields), overrides={**self.overrides, **fields}
+        )
+
     @classmethod
     def prepare(
         cls,
@@ -102,7 +114,11 @@ class GenerationContract:
         return self.producer.id if self.producer is not None else ""
 
     def composition(self, consumer_id: str) -> dict | None:
-        if "input_schema" not in self.overrides:
+        if (
+            self.producer is None
+            or "char_frequency" not in self.producer.output_schema.get("properties", {})
+            or "char_frequency" not in self.base.input_schema.get("properties", {})
+        ):
             return None
         return {
             "producer": self.input_from,
@@ -168,7 +184,7 @@ class GenerationContract:
             + json.dumps(self.producer.output_schema)
             + ". "
         )
-        if "input_schema" in self.overrides:
+        if self.composition(self.base.id):
             context += (
                 "Use payload['char_frequency'] as the existing frequency data. "
                 "Do not read the original file. Plot letters only (character.isalpha()). "

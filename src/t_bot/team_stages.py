@@ -4,7 +4,7 @@ import copy
 import json
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
-from typing import Protocol
+from typing import Protocol, TypedDict
 
 from t_bot.code_quality import coverage_schema, qa_criteria
 from t_bot.errors import BotError
@@ -18,6 +18,7 @@ from t_bot.tool_contract import (
     bind_tool_schema,
     compile_compact_contract,
     fixed_tool_fields,
+    normalize_pm_example,
     validate_math_contract_example,
     validate_tool_contract,
 )
@@ -190,6 +191,8 @@ class RoundPlan:
     number: int
     reuse_tests: bool = False
     preferred_model: str | None = None
+    qa_model: str | None = None
+    qa_triage_model: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -226,6 +229,10 @@ class QaAssessment:
         if self.triage is not None:
             feedback["qa"] = self.triage
         return feedback
+
+
+class _QAOptions(TypedDict, total=False):
+    preferred_model: str
 
 
 class _RoleCall(Protocol):
@@ -273,14 +280,29 @@ class RoleStages:
         schema = copy.deepcopy(SPEC_SCHEMA)
         if self._kind == "tool":
             schema["required"].append("tool_contract")
+            schema["properties"]["tool_contract"] = self._model_contract_schema()
         else:
             schema["properties"].pop("tool_contract")
         return schema
 
+    def _model_contract_schema(self) -> dict:
+        schema = copy.deepcopy(TOOL_CONTRACT_SCHEMA)
+        for name, value in fixed_tool_fields(self._developer_schema).items():
+            schema["properties"][name] = {"const": value}
+            schema["required"].remove(name)
+        return schema
+
     async def _check_interface(self, specification: dict) -> None:
         if "tool_contract" in specification:
-            validate_tool_contract(specification["tool_contract"], self._developer_schema)
-            validate_math_contract_example(self._request, specification["tool_contract"])
+            contract = specification["tool_contract"]
+            if not isinstance(contract, dict):
+                raise BotError("PM: tool_contract має бути об'єктом.")
+            # Fixed, verified caller values can be omitted by the model, never overwritten.
+            contract = {**fixed_tool_fields(self._developer_schema), **contract}
+            normalized = normalize_pm_example({**specification, "tool_contract": contract})
+            validate_tool_contract(normalized["tool_contract"], self._developer_schema)
+            validate_math_contract_example(self._request, normalized["tool_contract"])
+            specification["tool_contract"] = normalized["tool_contract"]
 
     async def prepare_initial_specification(
         self,
@@ -379,7 +401,8 @@ class RoleStages:
             **context,
             "tool_contract_instruction": "Finalize tool_contract with exact object JSON schemas, "
             "example is the direct input payload, example_result is the returned object, "
-            "null only when nondeterministic. Never wrap the example in input/output.",
+            "null only when nondeterministic. Never wrap the example in input/output. "
+            "Caller-owned schema fields may be omitted: the host inserts them exactly.",
         }
         try:
             return await self._ask(
@@ -430,17 +453,10 @@ class RoleStages:
         return {**prose, "tool_contract": contract}
 
     def _contract_schema(self) -> dict:
-        schema = copy.deepcopy(TOOL_CONTRACT_SCHEMA)
-        schema["properties"].update(
-            {
-                name: {"const": value}
-                for name, value in fixed_tool_fields(self._developer_schema).items()
-            }
-        )
         return {
             "type": "object",
             "additionalProperties": False,
-            "properties": {"tool_contract": schema},
+            "properties": {"tool_contract": self._model_contract_schema()},
             "required": ["tool_contract"],
         }
 
@@ -469,7 +485,8 @@ class RoleStages:
                         "Example is only arguments; example_result is only expected output. "
                         "For alternate success/error, use oneOf with required fields; "
                         "do not require both result and error if they are exclusive. "
-                        "Use actual requested data.",
+                        "Use actual requested data. Caller-owned fields may be omitted, "
+                        "not changed.",
                     }
                 ),
                 self._contract_schema(),
@@ -545,8 +562,17 @@ class RoleStages:
         )
 
     async def write_qa_suite(
-        self, final_spec: dict, candidate: dict, feedback: dict, tests: str
+        self,
+        final_spec: dict,
+        candidate: dict,
+        feedback: dict,
+        tests: str,
+        *,
+        preferred_model: str | None = None,
     ) -> str:
+        options: _QAOptions = (
+            {"preferred_model": preferred_model} if preferred_model is not None else {}
+        )
         qa = await self._ask(
             "QA",
             json.dumps(
@@ -562,19 +588,35 @@ class RoleStages:
                     "Place imports at module level and assertions inside unittest methods. "
                     "Do not adapt expected results to defective code. "
                     "Cover each explicitly requested operation, function and constant, "
-                    "and test rejected input rather than merely asserting an error field exists.",
+                    "and test rejected input rather than merely asserting an error field exists. "
+                    "The host validates schema-invalid arguments before invoke. "
+                    "Do not demand a particular exception from direct invoke outside its schema "
+                    "unless the approved specification explicitly requires it. "
+                    "Illustrative error text is not an exact string contract. "
+                    "On rework fix the concrete false assertion, or report a PM contradiction.",
                     "user_request": self._request,
                     "image_contract": image_contract(self._request, final_spec),
                 }
             ),
             QA_SCHEMA,
             "qa_write",
+            **options,
         )
         return qa["tests"]
 
     async def triage_qa_results(
-        self, final_spec: dict, candidate: dict, tests: str, execution: dict, contract: dict
+        self,
+        final_spec: dict,
+        candidate: dict,
+        tests: str,
+        execution: dict,
+        contract: dict,
+        *,
+        preferred_model: str | None = None,
     ) -> dict:
+        options: _QAOptions = (
+            {"preferred_model": preferred_model} if preferred_model is not None else {}
+        )
         criteria = qa_criteria(final_spec)
         schema: dict = REVIEW_SCHEMA
         independent = expression_coverage(criteria, candidate) if execution.get("passed") else {}
@@ -604,11 +646,14 @@ class RoleStages:
                     "Use uncovered for absent or weak "
                     "checks and return qa. Route code bugs to "
                     "developer, test defects to qa, and contradictory requirements "
-                    "to pm; explain findings.",
+                    "to pm; explain findings. Distinguish exact user-required error "
+                    "strings from illustrative examples. Do not route implementation "
+                    "defects to QA merely to rewrite a legitimate failing test.",
                 }
             ),
             schema,
             "qa_triage",
+            **options,
         )
         if not execution.get("passed"):
             return result
@@ -654,16 +699,31 @@ class RoleStages:
         execute_qa_suite: Callable[[RoundState], Awaitable[tuple[dict, dict]]],
         *,
         reuse_tests: bool,
+        preferred_model: str | None = None,
+        failed_triage_model: str | None = None,
     ) -> QaAssessment:
         # A fresh candidate must still pass the same failed suite.
         if not reuse_tests and not (state.target == "developer" and state.tests):
             state.tests = await self.write_qa_suite(
-                state.specification, state.candidate, state.feedback, state.tests
+                state.specification,
+                state.candidate,
+                state.feedback,
+                state.tests,
+                preferred_model=preferred_model,
             )
         execution, contract = await execute_qa_suite(state)
         if execution.get("target") in {"qa", "developer", "infrastructure"}:
             return QaAssessment(execution, contract, triage=None)
         triage = await self.triage_qa_results(
-            state.specification, state.candidate, state.tests, execution, contract
+            state.specification,
+            state.candidate,
+            state.tests,
+            execution,
+            contract,
+            preferred_model=(
+                failed_triage_model
+                if not execution.get("passed") and failed_triage_model
+                else preferred_model
+            ),
         )
         return QaAssessment(execution, contract, triage)

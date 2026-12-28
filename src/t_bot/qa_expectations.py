@@ -134,6 +134,42 @@ def reference_value(expression: str, semantics: str, references: dict | None = N
     return reference_math(expression)
 
 
+_LABELED_RESULT = re.compile(
+    r"(?:input|вхід)\s*:\s*(?P<expression>.+?)\s*,\s*(?:output|вихід)\s*:"
+    r"\s*`?[\[\{]\s*['\"]?result['\"]?\s*:\s*"
+    r"(?P<result>-?\d+(?:[.,]\d+)?(?:[eE][+-]?\d+)?)(?![\w,])",
+    re.IGNORECASE,
+)
+
+
+def _labeled_math_correction(
+    case: str, section: str, index: int, semantics: str, references: dict | None
+) -> tuple[str, dict] | None:
+    match = _LABELED_RESULT.search(case)
+    if not match:
+        return None
+    expression = match["expression"].strip().strip("`'\"")
+    value = reference_value(expression, semantics, references)
+    if value is None:
+        return None
+    number = float(match["result"].replace(",", "."))
+    if math.isclose(number, value, rel_tol=1e-7, abs_tol=1e-7):
+        return None
+    first, last = match.span("result")
+    finding = (
+        f"{section}[{index}]: неправильний результат {expression!r}: "
+        f"задано {number}, контрольний результат {value}."
+    )
+    return finding, {
+        "section": section,
+        "index": index,
+        "original": case,
+        "suggested": case[:first] + str(float(value)) + case[last:],
+        "expression": expression,
+        "reference": value,
+    }
+
+
 def audit_specification(
     request: str,
     spec: dict,
@@ -148,6 +184,12 @@ def audit_specification(
     if python_math_task(request):
         for section in ("requirements", "acceptance_criteria", "happy_path", "failure_path"):
             for index, case in enumerate(spec.get(section, [])):
+                labeled = _labeled_math_correction(case, section, index, semantics, references)
+                if labeled:
+                    finding, correction = labeled
+                    findings.append(finding)
+                    corrections.append(correction)
+                    continue
                 for match in re.finditer(r"['\"`]([^'\"`]+)['\"`]", case):
                     expression = match.group(1)
                     value = reference_value(expression, semantics, references)

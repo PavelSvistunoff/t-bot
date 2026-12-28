@@ -319,8 +319,17 @@ class DevelopmentRounds:
     ) -> AsyncIterator[RoundPlan]:
         ordinary_rounds = self.settings.extension_team_max_rounds
         recovery_enabled = self.settings.extension_team_recovery_enabled
+        qa_repairs = 0
         for number in range(1, ordinary_rounds + 1):
-            yield RoundPlan(number)
+            qa_model = None
+            if state.target == "qa":
+                qa_repairs += 1
+                qa_model = role_runner.qa_repair_model(qa_repairs)
+            yield RoundPlan(
+                number,
+                qa_model=qa_model,
+                qa_triage_model=role_runner.qa_repair_model(qa_repairs + 1),
+            )
         if recovery_enabled and await self._start_recovery_round(state, ordinary_rounds, journal):
             yield RoundPlan(
                 ordinary_rounds + 1,

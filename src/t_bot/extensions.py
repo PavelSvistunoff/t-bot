@@ -30,6 +30,7 @@ from t_bot.ollama import Ollama
 from t_bot.sandbox import Sandbox
 from t_bot.spec_approval import SpecReview
 from t_bot.store import Store
+from t_bot.tool_contract import explicit_tool_schemas
 
 
 class AgentDescription(BaseModel):
@@ -366,6 +367,9 @@ class Extensions:
             fixed_permissions=permissions is not None,
             fixed_dependencies=dependencies is not None,
         ).restrict(denied_permissions(request + "\n" + permission_request))
+        contract = contract.with_explicit_schemas(
+            explicit_tool_schemas(request, permission_request)
+        )
 
         validation_request = request
 

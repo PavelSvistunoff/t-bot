@@ -145,6 +145,20 @@ class RoleRunner:
             None,
         )
 
+    def qa_repair_model(self, repair_number: int) -> str | None:
+        """Use another configured model when QA rework, not JSON parsing, is stuck."""
+        alternatives = list(
+            dict.fromkeys(
+                model
+                for model in self.settings.extension_team_fallback_models
+                if model != self.default_model
+            )
+        )
+        if not alternatives:
+            return None
+        choices = [*alternatives, self.default_model]
+        return choices[(repair_number - 1) % len(choices)]
+
     async def reviewer_repair_model(self) -> str:
         fallback = self.first_configured_fallback()
         if fallback is not None:
