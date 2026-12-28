@@ -176,6 +176,7 @@ def audit_specification(
                     expected = re.match(
                         r"\s*(?:,\s*(?:інструмент|система|програма)\s+)?"
                         r"(?:поверт\w*|returns?|equals?|дорівню\w*|=)\s+"
+                        r"(?:`?\{\s*['\"]result['\"]\s*:\s*)?"
                         r"(-?\d+(?:[.,]\d+)?(?:[eE][+-]?\d+)?)(?![\w,])",
                         case[match.end() :],
                         re.IGNORECASE,

@@ -1,19 +1,31 @@
 """The PM-owned public tool interface, fixed for an approved specification."""
 
 import copy
+import math
 
 import jsonschema
 
 from t_bot.errors import BotError
 from t_bot.manifest import Manifest
+from t_bot.qa_expectations import math_semantics, python_math_task, reference_math
 
 MANIFEST_FIELDS = ("input_schema", "output_schema", "example")
-TOOL_CONTRACT_SCHEMA = {
+TOOL_CONTRACT_SCHEMA: dict = {
     "type": "object",
     "additionalProperties": False,
     "properties": {
-        "input_schema": {"type": "object", "description": "JSON Schema for invoke payload."},
-        "output_schema": {"type": "object", "description": "JSON Schema for returned object."},
+        "input_schema": {
+            "type": "object",
+            "required": ["type"],
+            "properties": {"type": {"const": "object"}},
+            "description": "JSON Schema for invoke payload; not shorthand field/type mapping.",
+        },
+        "output_schema": {
+            "type": "object",
+            "required": ["type"],
+            "properties": {"type": {"const": "object"}},
+            "description": "JSON Schema for returned object; define distinct success/error shapes.",
+        },
         "example": {
             "type": "object",
             "description": "Direct invoke argument object, without an input/output wrapper.",
@@ -141,3 +153,134 @@ def check_candidate_contract(specification: dict, candidate: dict) -> None:
     ]
     if changed:
         raise ContractMismatch("Developer змінив погоджений контракт: " + ", ".join(changed))
+
+
+def validate_math_contract_example(request: str, contract: dict) -> None:
+    """Reject a wrong independently computable expected result before owner approval."""
+    if not python_math_task(request) or math_semantics(request) != "math":
+        return
+    payload = contract.get("example", {})
+    expected = contract.get("example_result")
+    if len(payload) != 1 or not isinstance(expected, dict):
+        return
+    expression = next(iter(payload.values()))
+    actual = expected.get("result")
+    if (
+        not isinstance(expression, str)
+        or not isinstance(actual, int | float)
+        or isinstance(actual, bool)
+    ):
+        return
+    reference = reference_math(expression)
+    if reference is None:
+        return
+    try:
+        matches = math.isclose(actual, reference, rel_tol=1e-9, abs_tol=1e-9)
+    except OverflowError:
+        matches = actual == reference
+    if not matches:
+        raise BotError(
+            f"PM: example_result для {expression!r} має бути {reference}, а не {actual}."
+        )
+
+
+_FIELD_SCHEMA = {
+    "type": "object",
+    "additionalProperties": False,
+    "properties": {
+        "name": {"type": "string", "minLength": 1, "maxLength": 100},
+        "type": {"enum": ["string", "number", "integer", "boolean", "array", "object", "null"]},
+        "required": {"type": "boolean"},
+        "schema": {"type": "object"},
+    },
+    "required": ["name", "type", "required"],
+}
+COMPACT_CONTRACT_SCHEMA = {
+    "type": "object",
+    "additionalProperties": False,
+    "properties": {
+        "input_fields": {"type": "array", "maxItems": 64, "items": _FIELD_SCHEMA},
+        "output_fields": {"type": "array", "maxItems": 64, "items": _FIELD_SCHEMA},
+        "allow_extra_input": {"type": "boolean"},
+        "allow_extra_output": {"type": "boolean"},
+        "output_cases": {
+            "type": "array",
+            "maxItems": 12,
+            "items": {
+                "type": "array",
+                "minItems": 1,
+                "uniqueItems": True,
+                "items": {"type": "string"},
+            },
+        },
+        **{
+            key: TOOL_CONTRACT_SCHEMA["properties"][key]
+            for key in ("example", "example_result", "success_behavior", "error_behavior")
+        },
+    },
+    "required": [
+        "input_fields",
+        "output_fields",
+        "allow_extra_input",
+        "allow_extra_output",
+        "example",
+        "example_result",
+        "success_behavior",
+        "error_behavior",
+    ],
+}
+
+
+def _compile_fields(fields: list[dict], allow_extra: bool) -> dict:
+    properties: dict[str, dict] = {}
+    required = []
+    for field in fields:
+        name = field["name"]
+        if name in properties:
+            raise BotError(f"PM: duplicated interface field {name!r}.")
+        schema = field.get("schema", {})
+        if "type" in schema and schema["type"] != field["type"]:
+            raise BotError(f"PM: conflicting type for field {name!r}.")
+        properties[name] = {**schema, "type": field["type"]}
+        if field["required"]:
+            required.append(name)
+    return {
+        "type": "object",
+        "properties": properties,
+        "required": required,
+        "additionalProperties": allow_extra,
+    }
+
+
+def compile_compact_contract(proposal: dict, developer_schema: dict | None = None) -> dict:
+    """Compile only explicit field declarations; complex contracts can use the full schema path."""
+    try:
+        jsonschema.validate(proposal, COMPACT_CONTRACT_SCHEMA)
+        input_schema = _compile_fields(proposal["input_fields"], proposal["allow_extra_input"])
+        output_schema = _compile_fields(proposal["output_fields"], proposal["allow_extra_output"])
+        cases = proposal.get("output_cases", [])
+        if cases:
+            names = set(output_schema["properties"])
+            if any(not set(case) <= names for case in cases):
+                raise BotError("PM: output_cases references undeclared fields.")
+            alternatives = [frozenset(case) for case in cases]
+            if any(
+                first <= second
+                for i, first in enumerate(alternatives)
+                for j, second in enumerate(alternatives)
+                if i != j
+            ):
+                raise BotError("PM: output_cases must be distinct non-overlapping requirements.")
+            output_schema["oneOf"] = [{"required": case} for case in cases]
+        contract = {
+            "input_schema": input_schema,
+            "output_schema": output_schema,
+            **{
+                key: proposal[key]
+                for key in ("example", "example_result", "success_behavior", "error_behavior")
+            },
+        }
+        validate_tool_contract(contract, developer_schema)
+        return contract
+    except (jsonschema.ValidationError, ValueError) as exc:
+        raise BotError(f"PM: некоректний компактний контракт: {str(exc)[:500]}") from exc

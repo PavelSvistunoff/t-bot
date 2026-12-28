@@ -11,7 +11,17 @@ pytestmark = pytest.mark.team
 
 
 @pytest.mark.parametrize(
-    "case", ["clean", "malformed", "http_503", "missing", "timeout", "unavailable", "qa_rejects"]
+    "case",
+    [
+        "clean",
+        "malformed",
+        "http_503",
+        "missing",
+        "timeout",
+        "unavailable",
+        "qa_rejects",
+        "pm_contract_fallback",
+    ],
 )
 async def test_role_pipeline_http_boundary(components, settings, monkeypatch, case):
     _, extensions, _, _ = components
@@ -90,11 +100,15 @@ async def test_role_pipeline_http_boundary(components, settings, monkeypatch, ca
             }
         elif "source" in props:
             assert "# Runtime rules for Developer" in body["messages"][0]["content"]
+            manifest_props = props["manifest"]["properties"]
             result = {
                 "source": "def invoke(payload):\n    return {'doubled': payload['number'] * 2}\n",
                 "manifest": {
                     "id": "doubler",
-                    **{key: contract[key] for key in ("input_schema", "output_schema", "example")},
+                    **{
+                        key: manifest_props[key]["const"]
+                        for key in ("input_schema", "output_schema", "example")
+                    },
                 },
             }
         elif "tests" in props:
@@ -110,6 +124,24 @@ async def test_role_pipeline_http_boundary(components, settings, monkeypatch, ca
             }
         elif "decision" in props:
             result = {"decision": "approve", "findings": []}
+        elif case == "pm_contract_fallback" and "input_fields" in props:
+            result = {
+                "input_fields": [{"name": "number", "type": "integer", "required": True}],
+                "output_fields": [{"name": "doubled", "type": "integer", "required": True}],
+                "allow_extra_input": True,
+                "allow_extra_output": True,
+                **{
+                    key: contract[key]
+                    for key in ("example", "example_result", "success_behavior", "error_behavior")
+                },
+            }
+        elif case == "pm_contract_fallback" and "tool_contract" in schema.get("required", []):
+            bad = {**contract, "input_schema": {"number": "integer"}}
+            result = (
+                {"tool_contract": bad}
+                if set(props) == {"tool_contract"}
+                else {**spec, "tool_contract": bad}
+            )
         else:
             result = (
                 {**spec, "tool_contract": contract}
@@ -173,6 +205,12 @@ async def test_role_pipeline_http_boundary(components, settings, monkeypatch, ca
             if case == "missing":
                 assert chats[0][0] == "fallback"
                 assert primary not in shows
+            elif case == "pm_contract_fallback":
+                assert report["final_spec"]["tool_contract"]["example_result"] == {"doubled": 6}
+                assert report["final_spec"]["tool_contract"]["input_schema"]["properties"] == {
+                    "number": {"type": "integer"}
+                }
+                assert sum("input_fields" in props for _, props in chats) == 1
             elif case != "clean":
                 assert [item[0] for item in chats[:2]] == [primary, "fallback"]
             assert all(

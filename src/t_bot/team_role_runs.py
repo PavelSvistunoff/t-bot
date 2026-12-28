@@ -161,6 +161,7 @@ class RoleRunner:
         check: Callable[[dict], Awaitable[None]] | None = None,
         preferred_model: str | None = None,
         retry_context: Callable[[], str] | None = None,
+        max_attempts: int | None = None,
     ) -> dict:
         errors: list[str] = []
         failure_counts: dict[str, int] = {}
@@ -169,6 +170,8 @@ class RoleRunner:
             if role == "Supervisor"
             else self.settings.extension_team_stage_attempts
         )
+        if max_attempts is not None:
+            attempts = min(attempts, max_attempts)
         primary = preferred_model or self.default_model
         models = self._model_candidates(primary)
         for attempt in range(attempts):

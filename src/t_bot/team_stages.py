@@ -13,9 +13,12 @@ from t_bot.image_quality import image_contract
 from t_bot.research_sources import research_passages
 from t_bot.team_evidence import EVIDENCE_SCHEMA, validate_analysis
 from t_bot.tool_contract import (
+    COMPACT_CONTRACT_SCHEMA,
     TOOL_CONTRACT_SCHEMA,
     bind_tool_schema,
+    compile_compact_contract,
     fixed_tool_fields,
+    validate_math_contract_example,
     validate_tool_contract,
 )
 
@@ -235,6 +238,7 @@ class _RoleCall(Protocol):
         *,
         check: Callable[[dict], Awaitable[None]] | None = None,
         preferred_model: str | None = None,
+        max_attempts: int | None = None,
     ) -> dict: ...
 
 
@@ -276,6 +280,7 @@ class RoleStages:
     async def _check_interface(self, specification: dict) -> None:
         if "tool_contract" in specification:
             validate_tool_contract(specification["tool_contract"], self._developer_schema)
+            validate_math_contract_example(self._request, specification["tool_contract"])
 
     async def prepare_initial_specification(
         self,
@@ -339,30 +344,169 @@ class RoleStages:
             "analyst_revision",
             check=check_analysis,
         )
-        return await self._ask(
+        return await self._finalize_specification(draft, analysis)
+
+    def _final_context(self, draft: dict, analysis: dict) -> dict:
+        return {
+            "user_request": self._request,
+            "draft": draft,
+            **self._constraints,
+            "analyst_revision": analysis,
+            "caller_owned_tool_fields": fixed_tool_fields(self._developer_schema),
+            "instruction": "Preserve objective and user constraints. Ignore analyst "
+            "recommendations or examples conflicting with the request.",
+        }
+
+    async def _finalize_specification(self, draft: dict, analysis: dict) -> dict:
+        schema = self._final_spec_schema()
+        schema["properties"]["objective"] = {"const": draft["objective"]}
+        context = self._final_context(draft, analysis)
+
+        async def check_final(result: dict) -> None:
+            self._check_objective(result, draft)
+            await self._check_interface(result)
+
+        if self._kind != "tool":
+            return await self._ask(
+                "PM",
+                "Approve corrections and finalize:\n" + json.dumps(context),
+                schema,
+                "pm_final",
+                check=check_final,
+            )
+
+        combined = {
+            **context,
+            "tool_contract_instruction": "Finalize tool_contract with exact object JSON schemas, "
+            "example is the direct input payload, example_result is the returned object, "
+            "null only when nondeterministic. Never wrap the example in input/output.",
+        }
+        try:
+            return await self._ask(
+                "PM",
+                "Approve corrections and finalize:\n" + json.dumps(combined),
+                schema,
+                "pm_final",
+                check=check_final,
+                max_attempts=2,
+            )
+        except BotError as exc:
+            if not str(exc).startswith("PM:"):
+                raise
+            return await self._split_finalization(draft, context, str(exc)[:800])
+
+    @staticmethod
+    def _check_objective(result: dict, draft: dict) -> None:
+        if result.get("objective") != draft["objective"]:
+            raise BotError(
+                "PM: збережи початковий objective дослівно, не повторюй інструкції ролі."
+            )
+
+    async def _split_finalization(self, draft: dict, context: dict, error: str) -> dict:
+        """Recover any tool's contract independently, instead of repeating the entire plan."""
+        schema = copy.deepcopy(SPEC_SCHEMA)
+        schema["properties"].pop("tool_contract")
+        schema["properties"]["objective"] = {"const": draft["objective"]}
+
+        async def check_prose(result: dict) -> None:
+            self._check_objective(result, draft)
+
+        final = await self._ask(
             "PM",
-            "Approve corrections and finalize:\n"
-            + json.dumps(
+            json.dumps(
                 {
-                    "user_request": self._request,
-                    "draft": draft,
-                    **self._constraints,
-                    "analyst_revision": analysis,
-                    "tool_contract_instruction": (
-                        "For tools finalize tool_contract with exact input/output JSON schemas, "
-                        "example: the argument object passed directly to invoke; "
-                        "example_result: the returned object, null if nondeterministic. "
-                        "Never wrap the pair in input/output. "
-                        "explicit expected behavior and error behavior. "
-                        "Preserve user and caller constraints; prefer narrow schemas."
-                    ),
-                    "caller_owned_tool_fields": fixed_tool_fields(self._developer_schema),
+                    **context,
+                    "previous_error": error,
+                    "instruction": "Finalize only requirements, criteria and paths. "
+                    "Do not generate a tool contract yet. Preserve user constraints and objective.",
                 }
             ),
-            self._final_spec_schema(),
+            schema,
             "pm_final",
-            check=self._check_interface,
+            check=check_prose,
         )
+        prose = {key: value for key, value in final.items() if key != "tool_contract"}
+        contract = await self._request_tool_contract(prose, error)
+        return {**prose, "tool_contract": contract}
+
+    def _contract_schema(self) -> dict:
+        schema = copy.deepcopy(TOOL_CONTRACT_SCHEMA)
+        schema["properties"].update(
+            {
+                name: {"const": value}
+                for name, value in fixed_tool_fields(self._developer_schema).items()
+            }
+        )
+        return {
+            "type": "object",
+            "additionalProperties": False,
+            "properties": {"tool_contract": schema},
+            "required": ["tool_contract"],
+        }
+
+    async def _request_tool_contract(self, prose: dict, error: str) -> dict:
+        context = {
+            "user_request": self._request,
+            "specification": prose,
+            "caller_owned_tool_fields": fixed_tool_fields(self._developer_schema),
+        }
+
+        async def check_contract(result: dict) -> None:
+            if "tool_contract" not in result:
+                raise BotError("PM: відсутній tool_contract.")
+            await self._check_interface(result)
+
+        try:
+            result = await self._ask(
+                "PM",
+                json.dumps(
+                    {
+                        **context,
+                        "previous_error": error,
+                        "instruction": "Return ONLY tool_contract. Both schemas must be "
+                        "JSON Schema objects with type=object and explicit properties; "
+                        "nest properties as needed. "
+                        "Example is only arguments; example_result is only expected output. "
+                        "For alternate success/error, use oneOf with required fields; "
+                        "do not require both result and error if they are exclusive. "
+                        "Use actual requested data.",
+                    }
+                ),
+                self._contract_schema(),
+                "pm_contract",
+                check=check_contract,
+                max_attempts=2,
+            )
+            return result["tool_contract"]
+        except BotError as exc:
+            if not str(exc).startswith("PM:") or fixed_tool_fields(self._developer_schema):
+                raise
+            return await self._request_compact_contract(context, str(exc)[:800])
+
+    async def _request_compact_contract(self, context: dict, error: str) -> dict:
+        async def check_compact(result: dict) -> None:
+            validated = compile_compact_contract(result, self._developer_schema)
+            validate_math_contract_example(self._request, validated)
+
+        result = await self._ask(
+            "PM",
+            json.dumps(
+                {
+                    **context,
+                    "previous_error": error,
+                    "instruction": "Provide field declarations only, not full object schemas. "
+                    "Each field has name, type, required; optional schema holds JSON Schema "
+                    "constraints such as items or nested properties. "
+                    "Specify exclusive output_cases only for distinct outcomes. "
+                    "Example and example_result are direct JSON objects, not wrappers. "
+                    "Do not omit or invent requirements.",
+                }
+            ),
+            COMPACT_CONTRACT_SCHEMA,
+            "pm_contract",
+            check=check_compact,
+        )
+        return compile_compact_contract(result, self._developer_schema)
 
     async def revise_specification(
         self,
