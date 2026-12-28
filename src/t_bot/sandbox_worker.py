@@ -105,9 +105,11 @@ def run_tests(directory: str) -> dict:
         }
     output = io.StringIO()
     result = unittest.TextTestRunner(stream=output, verbosity=1).run(suite)
+    complete = result.testsRun == len(identifiers) and not result.skipped
     return {
-        "passed": result.wasSuccessful() and not result.skipped and not result.expectedFailures,
+        "passed": result.wasSuccessful() and complete and not result.expectedFailures,
         "tests_run": result.testsRun,
+        "test_ids": identifiers if complete else [],
         "coverage": coverage,
         "failures": [text[-4000:] for _, text in result.failures[:10]],
         "errors": [text[-4000:] for _, text in result.errors[:10]],

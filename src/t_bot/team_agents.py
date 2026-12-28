@@ -15,6 +15,7 @@ from google.adk.runners import Runner
 from google.adk.sessions import InMemorySessionService
 from google.genai import types
 
+from t_bot.code_quality import QUALITY_RULES
 from t_bot.errors import BotError
 from t_bot.ollama import Ollama
 
@@ -32,6 +33,8 @@ ROLE_INSTRUCTIONS = {
     "On final approval, evaluate analyst changes explicitly and produce the final task. "
     "When fixing contradictions, replace the rejected entries at the given section/index; "
     "adding an opposite statement elsewhere does not fix the task. Verify numeric examples. "
+    "Inspect unnecessary abstractions, avoidable dependencies, and numeric conversions "
+    "against quality_rules. Signals are suggestions only, never evidence by themselves. "
     "For images distinguish canvas size from head/feature size; mark examples as examples, "
     "and require deliverable files in FILESYSTEM_ROOT, never TMPDIR.",
     "Analyst": "You are the analyst. Research implementation using primary documentation. "
@@ -46,7 +49,7 @@ ROLE_INSTRUCTIONS = {
     "AGENTS.md and Clean Code principles: meaningful names, focused functions, one responsibility, "
     "explicit dependencies, typed contracts, clear errors, safe resource lifetime and minimal "
     "duplication. Preserve host-supplied manifest constraints. Fix concrete QA/reviewer feedback. "
-    "Never weaken requirements or tests to conceal implementation bugs.",
+    "Never weaken requirements or tests to conceal implementation bugs. " + QUALITY_RULES,
     "QA": "You are an independent QA engineer. Write executable Python unittest tests against the "
     "approved specification, not assumptions copied from the implementation. Cover happy path, "
     "failure path with meaningful assertions. Use methods named test_happy_* and "
@@ -59,6 +62,9 @@ ROLE_INSTRUCTIONS = {
     "No Markdown, code fences, bold markers or prose. Write 2 to 8 focused tests, "
     "keep test source under 10000 characters. Do not call sys.exit or unittest.main. "
     "Avoid real network and destructive workspace writes. "
+    "Cover each requirement and acceptance criterion in the supplied checklist. "
+    "For numeric tools check integer precision above 2**53 when permitted, and test "
+    "0.1 + 0.2 against 0.3 when exact decimal addition is required. "
     "Verify expected numbers using independent trusted references, not guessed constants. "
     "Python 5++2 is valid; math trigonometry uses radians. Do not assert exact error wording "
     "unless required. Return pm for contradictory specifications, qa for test defects. "
@@ -77,6 +83,8 @@ ROLE_INSTRUCTIONS = {
     "Check required vs properties in JSON Schema and existing error handling before objecting. "
     "Failure-path invalid operators are meant to be rejected, not added as supported operations. "
     "Do not block simple code on stylistic preferences without a concrete consequence. "
+    "Inspect unnecessary abstractions, avoidable dependencies, and numeric conversions "
+    "against quality_rules. Signals are suggestions only, never evidence by themselves. "
     "For images distinguish canvas from head size; only binding geometry_facts establish "
     "requirements. Cite any required dimension via size_claims; examples are not constraints.",
 }

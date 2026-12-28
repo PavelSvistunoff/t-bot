@@ -6,6 +6,7 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from typing import Protocol
 
+from t_bot.code_quality import coverage_schema, qa_criteria
 from t_bot.image_quality import image_contract
 from t_bot.team_evidence import EVIDENCE_SCHEMA, validate_analysis
 
@@ -329,6 +330,7 @@ class RoleStages:
                     "implementation": candidate,
                     "feedback": feedback,
                     "previous_tests": tests,
+                    "checklist": qa_criteria(final_spec),
                     "user_request": self._request,
                     "image_contract": image_contract(self._request, final_spec),
                 }
@@ -341,25 +343,44 @@ class RoleStages:
     async def triage_qa_results(
         self, final_spec: dict, candidate: dict, tests: str, execution: dict, contract: dict
     ) -> dict:
-        return await self._ask(
+        criteria = qa_criteria(final_spec)
+        schema = REVIEW_SCHEMA
+        if execution.get("passed"):
+            schema = coverage_schema(REVIEW_SCHEMA, criteria, execution.get("test_ids", []))
+        result = await self._ask(
             "QA",
             json.dumps(
                 {
                     "phase": "triage",
+                    "checklist": criteria,
                     "user_request": self._request,
                     "spec": final_spec,
                     "implementation": candidate,
                     "tests": tests,
                     "test_results": execution,
                     "image_contract": contract,
-                    "instruction": "Approve only if tests passed. Route code bugs to "
+                    "instruction": "Approve only if tests passed. For a passing suite fill "
+                    "requirement_checks for every checklist ID. Cite an executed test ID and "
+                    "explain which assertion verifies it. Use uncovered for absent or weak "
+                    "checks and return qa. Route code bugs to "
                     "developer, test defects to qa, and contradictory requirements "
                     "to pm; explain findings.",
                 }
             ),
-            REVIEW_SCHEMA,
+            schema,
             "qa_triage",
         )
+        if not execution.get("passed"):
+            return result
+        checks = result.get("requirement_checks", {})
+        missing = [key for key, item in checks.items() if item["test"] == "uncovered"]
+        if missing and result["decision"] == "approve":
+            return {
+                **result,
+                "decision": "qa",
+                "findings": ["Додайте перевірки для " + ", ".join(missing)],
+            }
+        return result
 
     async def propose_candidate(
         self,

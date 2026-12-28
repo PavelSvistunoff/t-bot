@@ -7,6 +7,7 @@ from pathlib import Path
 
 import jsonschema
 
+from t_bot.arithmetic_checks import check_addition_precision
 from t_bot.candidate_validation import verify_smoke_result
 from t_bot.errors import BotError
 from t_bot.extension_generation import GenerationContract
@@ -84,6 +85,9 @@ class ExtensionValidation:
             if candidate.kind == "tool":
                 oracle = await self.reference_values(request, manifest, {})
                 smoke_result = verify_smoke_result(request, manifest, result, oracle)
+                checks = await check_addition_precision(self.sandbox, manifest, source, workspace)
+                if checks:
+                    smoke_result["addition_precision_checks"] = checks
                 smoke_result.update(
                     await self._image_smoke_checks(request, manifest, source, result, workspace)
                 )

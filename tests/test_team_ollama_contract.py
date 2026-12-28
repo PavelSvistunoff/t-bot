@@ -73,6 +73,15 @@ async def test_role_pipeline_http_boundary(components, settings, monkeypatch, ca
             }
         elif "tests" in props:
             result = {"tests": ["import unittest", "import extension"], "notes": "Fixed fixture"}
+        elif "requirement_checks" in props:
+            result = {
+                "decision": "approve",
+                "findings": [],
+                "requirement_checks": {
+                    key: {"test": "suite.test_happy_double", "reason": "Checks 3 doubles to 6"}
+                    for key in ("R1", "A1")
+                },
+            }
         elif "decision" in props:
             result = {"decision": "approve", "findings": []}
         else:
@@ -84,6 +93,7 @@ async def test_role_pipeline_http_boundary(components, settings, monkeypatch, ca
         return_value={
             "passed": case != "qa_rejects",
             "tests_run": 2,
+            "test_ids": ["suite.test_happy_double", "suite.test_failure_type"],
             "failures": ["fixture fails"] if case == "qa_rejects" else [],
         }
     )

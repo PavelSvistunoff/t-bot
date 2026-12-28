@@ -4,6 +4,7 @@ import copy
 import json
 from collections.abc import AsyncIterator, Awaitable, Callable
 
+from t_bot.code_quality import QUALITY_RULES, review_signals
 from t_bot.config import Settings
 from t_bot.development_progress import DevelopmentEvent
 from t_bot.development_supervisor import DevelopmentSupervisor
@@ -16,9 +17,6 @@ from t_bot.image_quality import (
 from t_bot.qa_expectations import (
     artifact_fingerprint,
     audit_specification,
-)
-from t_bot.team_evidence import (
-    QUALITY_RULES,
 )
 from t_bot.team_review import ReviewCoordinator
 from t_bot.team_role_runs import RoleRunner, RunJournal
@@ -217,6 +215,7 @@ class DevelopmentRounds:
             {
                 "spec": state.specification,
                 "quality_rules": QUALITY_RULES,
+                "review_signals": review_signals(state.candidate["source"]),
                 "implementation": {
                     "manifest": state.candidate["manifest"],
                     "source": state.candidate["source"],
@@ -224,7 +223,10 @@ class DevelopmentRounds:
                 "image_contract": {"geometry_facts": contract["geometry_facts"]},
                 "instruction": "Review ONLY Developer source and manifest "
                 "against the task "
-                "and Clean Code. Test design, assertions and coverage belong to QA. "
+                "and Clean Code. Verify review_signals against actual source. Check avoidable "
+                "complexity and precision loss. Reject only concrete defects with evidence "
+                "and explain a simpler correction. Test design, assertions and coverage "
+                "belong to QA. "
                 "Do not request test changes or infer anything about unseen tests.",
             },
             image_review_schema(CODE_REVIEW_SCHEMA) if contract["enabled"] else CODE_REVIEW_SCHEMA,

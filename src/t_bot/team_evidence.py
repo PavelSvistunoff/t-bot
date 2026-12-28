@@ -15,11 +15,6 @@ EVIDENCE_SCHEMA = {
     },
     "required": ["pointer", "quote"],
 }
-QUALITY_RULES = (
-    "Clean Code: focused responsibilities, meaningful names, explicit contracts, "
-    "safe resource lifetime, concrete error handling. Explain a concrete consequence; "
-    "stylistic preferences alone do not block activation."
-)
 
 
 class EvidenceError(BotError):
