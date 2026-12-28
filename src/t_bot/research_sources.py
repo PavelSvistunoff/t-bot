@@ -202,3 +202,36 @@ def quote_mentions_identifiers(conclusion: str, quote: str) -> bool:
         re.search(r"(?<![\w.])" + re.escape(identifier) + r"(?!\w)", quote)
         for identifier in identifiers
     )
+
+
+MAX_PASSAGES_PER_PAGE = 18
+MAX_PASSAGE_CHARS = 750
+
+
+def _passage_candidates(text: str) -> list[str]:
+    """Take overlapping contiguous source excerpts without changing punctuation."""
+    words = list(re.finditer(r"\S+", text))
+    candidates = []
+    for start in range(0, len(words), 40):
+        first = words[start].start()
+        end = words[min(start + 60, len(words)) - 1].end()
+        excerpt = text[first : min(end, first + MAX_PASSAGE_CHARS)]
+        if excerpt.strip():
+            candidates.append(excerpt)
+    return list(dict.fromkeys(candidates))
+
+
+def research_passages(pages: list[dict], request: str) -> list[dict]:
+    """Offer bounded, topical selections whose quotes are always actual page text."""
+    terms = _terms(request)
+    passages = []
+    for page_number, page in enumerate(pages, 1):
+        if not page.get("url"):
+            continue
+        candidates = _passage_candidates(page.get("text", ""))
+        ranked = sorted(candidates, key=lambda quote: len(terms & _terms(quote)), reverse=True)
+        for index, quote in enumerate(ranked[:MAX_PASSAGES_PER_PAGE], 1):
+            passages.append(
+                {"evidence_id": f"P{page_number}-{index}", "url": page["url"], "quote": quote}
+            )
+    return passages

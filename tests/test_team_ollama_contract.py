@@ -79,7 +79,14 @@ async def test_role_pipeline_http_boundary(components, settings, monkeypatch, ca
         elif "source_checks" in props:
             result = {
                 **spec,
-                "source_checks": [{"url": url, "quote": quote, "conclusion": "Use docs"}],
+                "source_checks": [
+                    {
+                        "evidence_id": props["source_checks"]["items"]["properties"]["evidence_id"][
+                            "enum"
+                        ][0],
+                        "conclusion": "Use docs",
+                    }
+                ],
             }
         elif "source" in props:
             assert "# Runtime rules for Developer" in body["messages"][0]["content"]

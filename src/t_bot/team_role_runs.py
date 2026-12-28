@@ -198,6 +198,10 @@ class RoleRunner:
                 await self.journal.record(role, {"model": selected, "output": result})
                 if check is not None:
                     await check(result)
+                if phase == "analyst_revision":
+                    await self.journal.record(
+                        "AnalystEvidence", {"source_checks": result["source_checks"]}
+                    )
                 self.journal.reporter.emit(
                     DevelopmentEvent(
                         phase, "completed", self.journal.build_id, detail=_decision_detail(result)

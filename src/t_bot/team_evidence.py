@@ -134,8 +134,30 @@ def validate_evidence(item: dict, context: dict, *, page_quote: bool = False) ->
         )
 
 
+def _resolve_source_check(check: dict, passages: list[dict]) -> dict:
+    if "evidence_id" not in check:
+        return check  # Historical reports and exact literal quotations.
+    evidence_id = check["evidence_id"]
+    selected = next((item for item in passages if item["evidence_id"] == evidence_id), None)
+    if selected is None:
+        raise EvidenceError(
+            "Analyst: оберіть наявний evidence_id з source_passages, без вигадування.",
+            "analyst_sources",
+        )
+    if any(key in check and check[key] != selected[key] for key in ("url", "quote")):
+        raise EvidenceError(
+            "Analyst: evidence_id суперечить URL або цитаті; поверніть лише evidence_id.",
+            "analyst_sources",
+        )
+    return {**check, **selected}
+
+
 def validate_analysis(
-    analysis: dict, pages: list[dict], *, expected_objective: str | None = None
+    analysis: dict,
+    pages: list[dict],
+    *,
+    expected_objective: str | None = None,
+    passages: list[dict] | None = None,
 ) -> None:
     """Each research conclusion must cite a read URL and an exact excerpt."""
     if expected_objective is not None and normalized_quote(
@@ -151,14 +173,15 @@ def validate_analysis(
     checks = analysis.get("source_checks")
     if not isinstance(checks, list) or not checks:
         raise EvidenceError(
-            "Analyst: додай source_checks: [{conclusion, url, quote}]. "
-            "Кожен висновок спирається на прочитану web_pages сторінку; "
-            "quote — дослівний уривок її text, не snippet.",
+            "Analyst: додай source_checks: [{conclusion, evidence_id}]. "
+            "Кожен висновок спирається на готовий уривок source_passages, не snippet.",
             "analyst_sources",
         )
+    resolved = []
     for check in checks:
         if not isinstance(check, dict) or not str(check.get("conclusion", "")).strip():
             raise EvidenceError("Analyst: потрібен змістовний conclusion.", "analyst_sources")
+        check = _resolve_source_check(check, passages or [])
         page = next((page for page in pages if page["url"] == check.get("url")), None)
         if page is None:
             raise EvidenceError(
@@ -170,9 +193,12 @@ def validate_analysis(
         if not quote_mentions_identifiers(check["conclusion"], check["quote"]):
             raise EvidenceError(
                 "Analyst: цитата має стосуватися зазначеного API, а не загального опису. "
-                "Наведи дослівний уривок, що містить ідентифікатор із conclusion.",
+                "Обери evidence_id уривка, що містить відповідний ідентифікатор, "
+                "або звузь conclusion до того, що справді підтверджено.",
                 "analyst_sources",
             )
+        resolved.append(check)
+    analysis["source_checks"] = resolved
 
 
 def _code_pointer(pointer: str) -> bool:

@@ -303,6 +303,24 @@ async def test_pipeline_repairs_tmp_path_weak_qa_and_canvas_head_confusion(
                         ],
                     }
                 assert model == "qwen3-coder:30b"
+                return {
+                    "decision": "approve",
+                    "findings": [],
+                    "size_claims": [],
+                    "resolutions": [
+                        {
+                            "objection_id": 0,
+                            "code": {
+                                "pointer": "/implementation/source",
+                                "quote": 'Image.new("RGB", (500, 500), "white")',
+                            },
+                            "reason": (
+                                "200x200 is a nonbinding head-size example, not the canvas. "
+                                "The implementation creates a 500x500 canvas as allowed."
+                            ),
+                        }
+                    ],
+                }
             return {"decision": "approve", "findings": [], "size_claims": []}
         return specification()
 
