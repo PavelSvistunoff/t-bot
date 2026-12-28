@@ -75,7 +75,9 @@ class ExtensionTeam:
         self.roles = RoleAgents(ollama)
         self.web = WebSearch(settings.web_search_timeout_seconds, settings.web_search_max_results)
         self.webpages = WebpageReader(
-            settings.webpage_timeout_seconds, settings.webpage_max_bytes, settings.webpage_max_chars
+            settings.webpage_timeout_seconds,
+            settings.webpage_max_bytes,
+            min(200_000, settings.webpage_max_chars * 10),
         )
         self.history = BuildReports(settings)
         self.directory = self.history.directory
@@ -105,7 +107,11 @@ class ExtensionTeam:
         for result in selected:
             url = result["url"]
             try:
-                page = await self.webpages.read(url)
+                document = await self.webpages.read(url)
+                limit = self.settings.webpage_max_chars
+                page = {**document, "text": document["text"][:limit]}
+                if len(document["text"]) > limit:
+                    page["truncated"] = True
                 if not page.get("text", "").strip():
                     raise BotError("Сторінка не містить читабельного тексту.")
                 if not source_matches_page(result, page, research):
@@ -117,7 +123,7 @@ class ExtensionTeam:
                 await record("ReadWebpage", {"requested_url": url, "duplicate_url": page["url"]})
                 continue
             final_urls.add(page["url"])
-            pages.append(page)
+            pages.append({**page, "continuation": document["text"][limit:]})
             await record("ReadWebpage", {"requested_url": url, "page": page})
         return pages
 

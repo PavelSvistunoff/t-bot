@@ -57,15 +57,18 @@ ROLE_INSTRUCTIONS = {
     "QA": "You are an independent QA engineer. Write executable Python unittest tests against the "
     "approved specification, not assumptions copied from the implementation. Cover happy path, "
     "failure path with meaningful assertions. Use methods named test_happy_* and "
-    "test_failure_*. Import extension, use unittest.mock for external APIs. "
-    "The tests field MUST be an array of Python source lines, one string per line, "
-    "preserving indentation (4 spaces inside a class, 8 inside its methods). "
+    "test_failure_*. When writing tests return tests as objects with name and body. "
+    "body is an array of Python lines starting at column zero, with relative indentation "
+    "for nested blocks. The host supplies unittest, patch, extension, the TestCase class, "
+    "method definitions and self. Put extra imports inside the body. Each method needs "
+    "a real assertion. Never return checklist IDs, class definitions or method headers. "
     "Never import from __main__ or import private implementation classes. "
     "Do not execute assertions or calls at module import; use unittest methods. "
-    "Use import extension and the manifest entrypoint: extension.invoke(payload) for tools, "
+    "Use the manifest entrypoint: extension.invoke(payload) for tools, "
     "extension.build_agent(model, api_base) for agent factories. Never import your_module. "
     "ValueError and TypeError are builtins: do not import them. "
-    "No Markdown, code fences, bold markers or prose. Write 2 to 8 focused tests, "
+    "No Markdown or code fences. Initially write 2 to 8 focused tests. On repair return "
+    "only the requested methods, even if just one. Always "
     "keep test source under 10000 characters. Do not call sys.exit or unittest.main. "
     "Avoid real network and destructive workspace writes. "
     "Cover each requirement and acceptance criterion in the supplied checklist. "
@@ -82,10 +85,15 @@ ROLE_INSTRUCTIONS = {
     "naming, resource management and explicit contracts. Return developer for code defects, "
     "pm for requirement contradictions, or approve. Test quality, assertions, coverage and "
     "test naming are exclusively QA's responsibility. Do not request changes to tests or "
-    "infer the content of tests you have not seen. Each rejecting finding requires justifications "
-    "with finding_index, code={pointer,quote}, basis={pointer,quote}, and concrete impact. "
-    "Code evidence points only to /implementation/source or /implementation/manifest/...; "
-    "basis points to /spec/..., /user_request or /quality_rules. Copy exact quotes. "
+    "infer the content of tests you have not seen. Return findings=[] for approval. "
+    "For developer or pm return one object per defect in findings. Each object must contain "
+    "finding (short description), code (one L line ID or M manifest ID), basis (one B ID "
+    "from basis_refs), and impact (concrete consequence). Use the same code IDs for resolutions. "
+    "Only select evidence that directly supports the claim. The host restores exact quotes. "
+    "Trace the public entrypoint through helpers and exception handlers. Distinguish actual "
+    "calls from strings, mode names, comments and data. Check direct_call_targets_by_line "
+    "before alleging a prohibited call. For indirect calls explain the binding and data flow. "
+    "Line labels and call targets are navigation aids, never proof of safety. "
     "Check required vs properties in JSON Schema and existing error handling before objecting. "
     "Failure-path invalid operators are meant to be rejected, not added as supported operations. "
     "Do not block simple code on stylistic preferences without a concrete consequence. "
@@ -124,57 +132,28 @@ class StructuredOllama(BaseLlm):
         yield LlmResponse(content=types.Content(role="model", parts=[types.Part(text=result)]))
 
 
-def _format_qa_tests(lines: list[str], answer: str) -> str:
-    source = "\n".join(lines) + "\n"
-    tree = ast.parse(source, filename="tests.py")
-    placeholders = {"import_extension", "your_module", "your_extension", "pytest", "__main__"}
-    for statement in tree.body:
-        if isinstance(statement, ast.Assert) or (
-            isinstance(statement, ast.Expr) and not isinstance(statement.value, ast.Constant)
-        ):
-            raise RoleOutputError(
-                "QA: assertions and calls belong inside unittest methods, not module scope.",
-                answer,
-            )
-    aliases = {
-        alias.asname or alias.name
-        for node in ast.walk(tree)
-        if isinstance(node, ast.Import)
-        for alias in node.names
-        if alias.name == "extension"
+def _review_for_pipeline(data: dict) -> dict:
+    """Зберігає формат звітів і зв’язує кожен дефект із його доказами за позицією."""
+    items = data["findings"]
+    if data["decision"] == "approve":
+        if items:
+            raise ValueError("Reviewer: схвалення потребує порожнього findings.")
+        return data
+    if not items:
+        raise ValueError("Reviewer: для відхилення потрібне обґрунтоване зауваження.")
+    return {
+        **data,
+        "findings": [item["finding"] for item in items],
+        "justifications": [
+            {
+                "finding_index": index,
+                "code": item["code"],
+                "basis": item["basis"],
+                "impact": item["impact"],
+            }
+            for index, item in enumerate(items)
+        ],
     }
-    for node in ast.walk(tree):
-        if (
-            isinstance(node, ast.Attribute)
-            and isinstance(node.value, ast.Name)
-            and node.value.id in aliases
-            and node.attr not in {"invoke", "build_agent"}
-        ):
-            raise RoleOutputError(
-                "QA: use the public extension entrypoint, not implementation attributes.",
-                answer,
-            )
-        if isinstance(node, ast.ImportFrom) and node.module == "extension":
-            if any(alias.name not in {"invoke", "build_agent"} for alias in node.names):
-                raise RoleOutputError(
-                    "QA: import only the public extension entrypoint (invoke or build_agent).",
-                    answer,
-                )
-        modules = (
-            [node.module or ""]
-            if isinstance(node, ast.ImportFrom)
-            else [name.name for name in node.names]
-            if isinstance(node, ast.Import)
-            else []
-        )
-        if any(module.split(".")[0] in placeholders for module in modules):
-            raise RoleOutputError(
-                "QA: неправильний імпорт тестованого модуля. Використайте лише "
-                "import extension і entrypoint з маніфесту, unittest та unittest.mock. "
-                "Модулі import_extension/your_module/pytest/__main__ не є публічним API.",
-                answer,
-            )
-    return source
 
 
 def _parse_role_answer(role: str, answer: str, schema: dict) -> dict:
@@ -202,8 +181,8 @@ def _parse_role_answer(role: str, answer: str, schema: dict) -> dict:
             }
         )
         jsonschema.validate(data, contract)
-        if role == "QA" and "tests" in data:
-            data["tests"] = _format_qa_tests(data["tests"], answer)
+        if role == "Reviewer":
+            return _review_for_pipeline(data)
         if role == "Developer":
             ast.parse(data["source"], filename="extension.py")
         return data
@@ -215,6 +194,20 @@ def _parse_role_answer(role: str, answer: str, schema: dict) -> dict:
         ) from exc
     except (ValueError, jsonschema.ValidationError, jsonschema.SchemaError) as exc:
         detail = str(getattr(exc, "message", exc))[:500]
+        if role == "QA" and "tests" in schema.get("properties", {}):
+            raise RoleOutputError(
+                f"QA: невалідний Python або формат тестів: {detail}. "
+                "Return tests as objects with name and body (Python lines). "
+                "Checklist IDs and field names are not executable tests.",
+                answer,
+            ) from exc
+        if role == "Reviewer":
+            raise RoleOutputError(
+                f"Reviewer: некоректний JSON-контракт: {detail}. "
+                "Return one object per defect in findings with finding, code, basis and impact. "
+                "Select code and basis from their allowed IDs. Approval needs findings=[].",
+                answer,
+            ) from exc
         raise RoleOutputError(
             f"{role}: некоректний JSON-контракт: {detail}. "
             "Return concise valid JSON, raw Python without Markdown; "

@@ -189,19 +189,22 @@ def refined_query(queries: list[str]) -> str | None:
     return query[: 500 - len(suffix)] + suffix
 
 
-def quote_mentions_identifiers(conclusion: str, quote: str) -> bool:
-    """Require an explicit API claim to name at least one of its cited identifiers.
-
-    The check deliberately does not pretend to establish semantic entailment.
-    Natural language claims without explicit identifiers retain exact-quote validation.
-    """
+def claim_identifiers(conclusion: str) -> set[str]:
     claim = re.sub(r"https?://\S+", "", conclusion)
     identifiers = set(re.findall(r"`([a-zA-Z_]\w*(?:\.[a-zA-Z_]\w*)*)(?:\(\))?`", claim))
     identifiers.update(re.findall(r"\b[a-zA-Z_]\w*(?:\.[a-zA-Z_]\w*)+\b", claim))
-    return not identifiers or any(
-        re.search(r"(?<![\w.])" + re.escape(identifier) + r"(?!\w)", quote)
-        for identifier in identifiers
-    )
+    return identifiers
+
+
+def identifier_match(identifier: str, text: str) -> re.Match[str] | None:
+    """Збіг повної назви з урахуванням регістру й меж ідентифікатора."""
+    return re.search(r"(?<![\w.])" + re.escape(identifier) + r"(?!\w)", text)
+
+
+def quote_mentions_identifiers(conclusion: str, quote: str) -> bool:
+    """Лексична перевірка щонайменше одного явно названого ідентифікатора."""
+    identifiers = claim_identifiers(conclusion)
+    return not identifiers or any(identifier_match(name, quote) for name in identifiers)
 
 
 MAX_PASSAGES_PER_PAGE = 18

@@ -102,7 +102,12 @@ async def test_role_pipeline_http_boundary(components, settings, monkeypatch, ca
             assert "# Runtime rules for Developer" in body["messages"][0]["content"]
             manifest_props = props["manifest"]["properties"]
             result = {
-                "source": "def invoke(payload):\n    return {'doubled': payload['number'] * 2}\n",
+                "source": (
+                    "def invoke(payload):\n"
+                    "    if type(payload['number']) is not int:\n"
+                    "        raise TypeError('Expected an integer')\n"
+                    "    return {'doubled': payload['number'] * 2}\n"
+                ),
                 "manifest": {
                     "id": "doubler",
                     **{
@@ -112,7 +117,22 @@ async def test_role_pipeline_http_boundary(components, settings, monkeypatch, ca
                 },
             }
         elif "tests" in props:
-            result = {"tests": ["import unittest", "import extension"], "notes": "Fixed fixture"}
+            result = {
+                "tests": [
+                    {
+                        "name": "test_happy_double",
+                        "body": ["self.assertEqual(extension.invoke({'number': 3})['doubled'], 6)"],
+                    },
+                    {
+                        "name": "test_failure_type",
+                        "body": [
+                            "with self.assertRaises(TypeError):",
+                            "    extension.invoke({'number': 'invalid'})",
+                        ],
+                    },
+                ],
+                "notes": "Fixed fixture",
+            }
         elif "requirement_checks" in props:
             result = {
                 "decision": "approve",

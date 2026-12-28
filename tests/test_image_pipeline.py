@@ -131,13 +131,15 @@ class CatTests(unittest.TestCase):
         sampled = []
         for seed in (11, 29, 47):
             random.seed(seed)
-            sampled.append(json.dumps(extension.sample_traits()[{feature!r}]))
+            sampled.append(json.dumps(extension.invoke({{}})["traits"][{feature!r}]))
         self.assertGreater(len(set(sampled)), 1)
         pixels = []
         for value in {variants[feature]!r}:
             traits = {{"fur": [100, 100, 100], "size": 180, "ears": 20, "eyes": 5, "whiskers": 15}}
             traits[{feature!r}] = value
-            with patch("extension.sample_traits", return_value=traits):
+            samples = [*traits["fur"], traits["size"], traits["ears"],
+                       traits["eyes"], traits["whiskers"]]
+            with patch("random.randint", side_effect=samples):
                 result = extension.invoke({{}})
             with Image.open(result["file_path"]) as image:
                 pixels.append(image.crop({regions[feature]!r}).tobytes())

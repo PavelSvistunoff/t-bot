@@ -114,3 +114,85 @@ async def test_analyst_selects_id_and_pm_receives_canonical_source():
     check = captured["analyst_revision"]["source_checks"][0]
     assert check["url"] == PAGE["url"]
     assert check["quote"] in PAGE["text"]
+
+
+async def test_repair_requests_only_disputed_claims_and_revalidates_continuation():
+    page = {
+        "url": "https://example.org/storage",
+        "text": "Use storage.open to open the database.",
+        "continuation": " hidden " * 300 + "Use storage.flush to persist pending writes.",
+    }
+    captured = {}
+
+    async def ask(role, context, schema, phase, **kwargs):
+        if phase == "pm_draft":
+            return SPEC
+        if phase == "analyst_plan":
+            return {"queries": ["storage"]}
+        if phase != "analyst_revision":
+            captured.update(json.loads(context.split("\n", 1)[1]))
+            return SPEC
+        assert "hidden" not in context
+        result = {
+            **SPEC,
+            "source_checks": [
+                {"conclusion": "Use storage.open", "evidence_id": "P1-1"},
+                {"conclusion": "Use storage.flush", "evidence_id": "P1-1"},
+            ],
+        }
+        with pytest.raises(EvidenceError):
+            await kwargs["check"](result)
+        feedback = json.loads(kwargs["retry_context"]())
+        (failure,) = feedback["failed_checks"]
+        assert failure["failed_check"] == 2
+        assert failure["identifiers"] == ["storage.flush"]
+        (extra,) = feedback["additional_passages"]
+        assert extra["quote"] in page["continuation"]
+        assert len(extra["quote"]) <= 750
+        assert set(schema["properties"]) == {"source_checks"}
+        replacement = {
+            "source_checks": [
+                {"conclusion": "Use storage.delete", "evidence_id": extra["evidence_id"]}
+            ]
+        }
+        with pytest.raises(EvidenceError):
+            await kwargs["check"](replacement)
+        replacement["source_checks"][0]["conclusion"] = "Use storage.flush"
+        answer = _parse_role_answer(role, json.dumps(replacement), schema)
+        await kwargs["check"](answer)
+        return answer
+
+    async def research(queries):
+        return [], [page]
+
+    await RoleStages("Use storage", ask, kind="agent").prepare_initial_specification("", research)
+    first, second = captured["analyst_revision"]["source_checks"]
+    assert first["quote"] == page["text"]
+    assert "storage.flush" in second["quote"]
+    assert second["url"] == page["url"]
+
+
+async def test_local_identifier_is_only_a_hint_with_matching_namespace():
+    from t_bot.analyst_recovery import AnalystRecovery
+    from t_bot.team_stages import ANALYSIS_SCHEMA
+
+    page = {
+        "url": "https://example.org/widgets",
+        "title": "widgets reference",
+        "text": "The Render class draws shapes. render is a separate function.",
+    }
+    recovery = AnalystRecovery([page], [], SPEC["objective"], ANALYSIS_SCHEMA)
+    checks = [
+        {"conclusion": f"Use {name}", "evidence_id": "missing"}
+        for name in ("widgets.Render", "other.Render", "widgets.RENDER")
+    ]
+    with pytest.raises(EvidenceError):
+        await recovery.check({**SPEC, "source_checks": checks})
+    local, foreign, wrong_case = json.loads(recovery.prompt())["failed_checks"]
+    assert local["matching_passages"] == []
+    assert local["local_name"] == "Render"
+    assert "local_hints" not in foreign and "local_hints" not in wrong_case
+    with pytest.raises(EvidenceError):
+        await recovery.check(
+            {"source_checks": [{**item, "evidence_id": local["local_hints"][0]} for item in checks]}
+        )

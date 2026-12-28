@@ -6,12 +6,15 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from typing import Protocol, TypedDict
 
+from t_bot.analyst_recovery import AnalystRecovery
 from t_bot.code_quality import coverage_schema, qa_criteria
 from t_bot.errors import BotError
 from t_bot.expression_checks import expression_coverage
 from t_bot.image_quality import image_contract
+from t_bot.qa_suite import QA_SCHEMA as QA_SCHEMA
+from t_bot.qa_suite import QaSuiteDraft
 from t_bot.research_sources import research_passages
-from t_bot.team_evidence import EVIDENCE_SCHEMA, validate_analysis
+from t_bot.team_evidence import EVIDENCE_SCHEMA
 from t_bot.tool_contract import (
     COMPACT_CONTRACT_SCHEMA,
     TOOL_CONTRACT_SCHEMA,
@@ -64,19 +67,6 @@ QUERY_SCHEMA = {
     },
     "required": ["queries"],
 }
-QA_SCHEMA = {
-    "type": "object",
-    "properties": {
-        "tests": {
-            "type": "array",
-            "minItems": 1,
-            "maxItems": 300,
-            "items": {"type": "string", "maxLength": 500},
-        },
-        "notes": {"type": "string", "maxLength": 4000},
-    },
-    "required": ["tests", "notes"],
-}
 REVIEW_SCHEMA = {
     "type": "object",
     "properties": {
@@ -91,22 +81,28 @@ REVIEW_SCHEMA = {
 }
 
 
-CODE_REVIEW_SCHEMA: dict = copy.deepcopy(REVIEW_SCHEMA)
-CODE_REVIEW_SCHEMA["properties"]["decision"] = {"enum": ["approve", "developer", "pm"]}
-CODE_REVIEW_SCHEMA["properties"]["justifications"] = {
-    "type": "array",
-    "maxItems": 20,
-    "items": {
-        "type": "object",
-        "additionalProperties": False,
-        "properties": {
-            "finding_index": {"type": "integer", "minimum": 0},
-            "code": EVIDENCE_SCHEMA,
-            "basis": EVIDENCE_SCHEMA,
-            "impact": {"type": "string", "minLength": 1, "maxLength": 1000},
+CODE_REVIEW_SCHEMA: dict = {
+    "type": "object",
+    "additionalProperties": False,
+    "properties": {
+        "decision": {"enum": ["approve", "developer", "pm"]},
+        "findings": {
+            "type": "array",
+            "maxItems": 20,
+            "items": {
+                "type": "object",
+                "additionalProperties": False,
+                "properties": {
+                    "finding": {"type": "string", "minLength": 1, "maxLength": 1000},
+                    "code": EVIDENCE_SCHEMA,
+                    "basis": EVIDENCE_SCHEMA,
+                    "impact": {"type": "string", "minLength": 1, "maxLength": 1000},
+                },
+                "required": ["finding", "code", "basis", "impact"],
+            },
         },
-        "required": ["finding_index", "code", "basis", "impact"],
     },
+    "required": ["decision", "findings"],
 }
 ANALYSIS_SCHEMA: dict = copy.deepcopy(SPEC_SCHEMA)
 ANALYSIS_SCHEMA["properties"]["source_checks"] = {
@@ -246,6 +242,7 @@ class _RoleCall(Protocol):
         check: Callable[[dict], Awaitable[None]] | None = None,
         preferred_model: str | None = None,
         max_attempts: int | None = None,
+        retry_context: Callable[[], str] | None = None,
     ) -> dict: ...
 
 
@@ -332,16 +329,8 @@ class RoleStages:
         research, pages = await gather_evidence(plan["queries"])
         passages = research_passages(pages, "\n".join([self._request, *plan["queries"]]))
 
-        async def check_analysis(result: dict) -> None:
-            validate_analysis(
-                result, pages, expected_objective=draft["objective"], passages=passages
-            )
-
-        analysis_schema = copy.deepcopy(ANALYSIS_SCHEMA)
-        analysis_schema["properties"]["objective"]["const"] = draft["objective"]
-        if passages:
-            source_fields = analysis_schema["properties"]["source_checks"]["items"]["properties"]
-            source_fields["evidence_id"] = {"enum": [item["evidence_id"] for item in passages]}
+        recovery = AnalystRecovery(pages, passages, draft["objective"], ANALYSIS_SCHEMA)
+        recovery.schema["properties"]["objective"]["const"] = draft["objective"]
         analysis = await self._ask(
             "Analyst",
             json.dumps(
@@ -358,13 +347,21 @@ class RoleStages:
                     "Keep claims narrow when documentation evidence is incomplete.",
                     "draft": draft,
                     "web_results": research,
-                    "web_pages": [{**page, "text": page.get("text", "")[:750]} for page in pages],
+                    "web_pages": [
+                        {
+                            "url": page.get("url"),
+                            "title": page.get("title"),
+                            "text": page.get("text", "")[:750],
+                        }
+                        for page in pages
+                    ],
                     "source_passages": passages,
                 }
             ),
-            analysis_schema,
+            recovery.schema,
             "analyst_revision",
-            check=check_analysis,
+            check=recovery.check,
+            retry_context=recovery.prompt,
         )
         return await self._finalize_specification(draft, analysis)
 
@@ -573,6 +570,7 @@ class RoleStages:
         options: _QAOptions = (
             {"preferred_model": preferred_model} if preferred_model is not None else {}
         )
+        draft = QaSuiteDraft(kind=self._kind, previous=tests, execution=feedback.get("execution"))
         qa = await self._ask(
             "QA",
             json.dumps(
@@ -582,10 +580,11 @@ class RoleStages:
                     "feedback": feedback,
                     **self._constraints,
                     "previous_tests": tests,
+                    "coverage_preservation": draft.executed.instructions(),
                     "checklist": qa_criteria(final_spec),
                     "instruction": "Test ONLY the approved public entrypoint. "
                     "Do not access implementation internals or import __main__. "
-                    "Place imports at module level and assertions inside unittest methods. "
+                    "Return method bodies with local imports and assertions. Use extension. "
                     "Do not adapt expected results to defective code. "
                     "Cover each explicitly requested operation, function and constant, "
                     "and test rejected input rather than merely asserting an error field exists. "
@@ -598,11 +597,17 @@ class RoleStages:
                     "image_contract": image_contract(self._request, final_spec),
                 }
             ),
-            QA_SCHEMA,
+            draft.schema,
             "qa_write",
+            check=draft.check,
+            retry_context=draft.prompt,
             **options,
         )
-        return qa["tests"]
+        if draft.source is not None:
+            return draft.source
+        if isinstance(qa["tests"], str):
+            return qa["tests"]
+        raise BotError("QA: набір методів не пройшов перевірку.")
 
     async def triage_qa_results(
         self,

@@ -78,6 +78,21 @@ class _QaResult(unittest.TextTestResult):
         self.extension_file = extension_file
         self.code_errors = 0
         self.test_errors = 0
+        self.failed_lines: dict[str, list[int]] = {}
+
+    def _record_failure_site(self, error) -> None:
+        test_file = str(Path(self.extension_file).with_name("tests.py"))
+        for frame in traceback.extract_tb(error[2]):
+            if frame.filename == test_file and frame.name.startswith("test_") and frame.lineno:
+                lines = self.failed_lines.setdefault(frame.name, [])
+                if frame.lineno not in lines:
+                    lines.append(frame.lineno)
+                return
+
+    def addSubTest(self, test, subtest, err):
+        if err is not None:
+            self._record_failure_site(err)
+        super().addSubTest(test, subtest, err)
 
     def _has_extension_frame(self, error) -> bool:
         return any(
@@ -85,6 +100,7 @@ class _QaResult(unittest.TextTestResult):
         )
 
     def addError(self, test, err):
+        self._record_failure_site(err)
         if self._has_extension_frame(err):
             # A failure-path exception may be valid behavior with a wrong QA oracle.
             if ".test_failure_" not in test.id():
@@ -94,6 +110,7 @@ class _QaResult(unittest.TextTestResult):
         super().addError(test, err)
 
     def addFailure(self, test, err):
+        self._record_failure_site(err)
         if self._has_extension_frame(err):
             self.code_errors += 1
         super().addFailure(test, err)
@@ -172,6 +189,7 @@ def run_tests(directory: str) -> dict:
         "passed": result.wasSuccessful() and complete and not result.expectedFailures,
         "tests_run": result.testsRun,
         "test_ids": identifiers if complete else [],
+        "failed_lines": result.failed_lines,
         "coverage": coverage,
         "failures": [text[-4000:] for _, text in result.failures[:10]],
         "errors": [text[-4000:] for _, text in result.errors[:10]],

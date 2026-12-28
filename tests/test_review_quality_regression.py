@@ -1,6 +1,7 @@
 """Regression tests for evidence-bearing reviewer objections surviving model retries."""
 
 import copy
+import json
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -9,6 +10,7 @@ import pytest
 from t_bot.development_progress import ProgressReporter
 from t_bot.development_supervisor import DevelopmentSupervisor
 from t_bot.errors import BotError
+from t_bot.team_agents import RoleOutputError, _parse_role_answer
 from t_bot.team_evidence import (
     EvidenceError,
     anchored_review_objections,
@@ -193,3 +195,136 @@ async def test_unchanged_candidate_in_new_round_still_has_unresolved_objection(s
     changed["implementation"]["source"] = SOURCE.replace("    pass\n", "    return True\n")
     result, _ = await coordinator.review(changed, CODE_REVIEW_SCHEMA, "reviewer", check)
     assert result == APPROVE
+
+
+def test_reviewer_groups_each_defect_with_its_own_evidence():
+    items = [
+        {
+            "finding": 'Missing validation, including "empty" input',
+            **rejection()["justifications"][0],
+        },
+        {
+            "finding": "Check failure path",
+            **rejection("/implementation/source", "if node is None:")["justifications"][0],
+        },
+    ]
+    for item in items:
+        del item["finding_index"]
+    answer = json.dumps({"decision": "developer", "findings": items})
+    review = _parse_role_answer("Reviewer", answer, CODE_REVIEW_SCHEMA)
+    assert review["findings"] == [item["finding"] for item in items]
+    assert [item["finding_index"] for item in review["justifications"]] == [0, 1]
+    validate_review_justifications(review, CONTEXT)
+    items[1]["basis"]["quote"] = "invented"
+    review = _parse_role_answer(
+        "Reviewer", json.dumps({"decision": "pm", "findings": items}), CODE_REVIEW_SCHEMA
+    )
+    with pytest.raises(EvidenceError):
+        validate_review_justifications(review, CONTEXT)
+    assert len(anchored_review_objections(review, CONTEXT)) == 2
+
+
+@pytest.mark.parametrize(
+    "findings",
+    [
+        ["finding_index=0", "code={}", "basis={}", "impact=missing"],
+        [{"finding": "Broken", "impact": "Data loss"}],
+        [],
+    ],
+)
+def test_reviewer_rejects_fragmented_or_incomplete_objections(findings):
+    with pytest.raises(RoleOutputError):
+        _parse_role_answer(
+            "Reviewer",
+            json.dumps({"decision": "developer", "findings": findings}),
+            CODE_REVIEW_SCHEMA,
+        )
+
+
+def test_approval_keeps_image_claims_and_objection_resolutions():
+    from t_bot.image_quality import image_review_schema
+    from t_bot.team_evidence import REVIEW_RESOLUTIONS_SCHEMA
+
+    schema = image_review_schema(CODE_REVIEW_SCHEMA)
+    schema["properties"]["resolutions"] = REVIEW_RESOLUTIONS_SCHEMA
+    resolution = {
+        "objection_id": 0,
+        "code": {"pointer": "/implementation/source", "quote": "if node is None:"},
+        "reason": "The guard already rejects missing input.",
+    }
+    answer = {**APPROVE, "size_claims": [], "resolutions": [resolution]}
+    assert _parse_role_answer("Reviewer", json.dumps(answer), schema) == answer
+
+
+async def test_review_selects_scoped_references_and_resolves_with_exact_source(settings):
+    context = {
+        **CONTEXT,
+        "implementation": {
+            "source": 'def process(data):\n    return codec.read(data, mode="remove")\n',
+            "manifest": {"config/key~": "safe"},
+        },
+    }
+    coordinator, ask, report = make_review_coordinator(settings, [])
+
+    async def answer(role, model, prompt, schema):
+        data = json.JSONDecoder().raw_decode(prompt)[0]
+        assert data["direct_call_targets_by_line"] == {"2": ["codec.read"]}
+        assert "/implementation/manifest/config~1key~0" in data["manifest_refs"].values()
+        assert "private QA data" not in prompt
+        basis = next(
+            k for k, v in data["basis_refs"].items() if v["path"] == "/spec/requirements/0"
+        )
+        finding = {
+            "finding": "Check decoding",
+            "impact": "input may be invalid",
+            "code": "L2",
+            "basis": basis,
+        }
+        for key, value in [("code", basis), ("basis", "L2"), ("code", "L999")]:
+            with pytest.raises(RoleOutputError):
+                _parse_role_answer(
+                    role,
+                    json.dumps({"decision": "developer", "findings": [{**finding, key: value}]}),
+                    schema,
+                )
+        return _parse_role_answer(
+            role, json.dumps({"decision": "developer", "findings": [finding]}), schema
+        )
+
+    ask.side_effect = answer
+    review, _ = await coordinator.review(
+        context,
+        CODE_REVIEW_SCHEMA,
+        "reviewer",
+        AsyncMock(),
+        {"test_results": {"private": "private QA data"}},
+    )
+    item = review["justifications"][0]
+    assert item["code"] == {
+        "pointer": "/implementation/source",
+        "quote": '    return codec.read(data, mode="remove")',
+    }
+    assert item["basis"] == {"pointer": "/spec/requirements/0", "quote": "Reject invalid input"}
+
+    async def resolve(role, model, prompt, schema):
+        assert "previous_review_objections" in prompt
+        return _parse_role_answer(
+            role,
+            json.dumps(
+                {
+                    **APPROVE,
+                    "resolutions": [
+                        {
+                            "objection_id": 0,
+                            "code": "L2",
+                            "reason": "Mode is data passed to the decoder.",
+                        }
+                    ],
+                }
+            ),
+            schema,
+        )
+
+    ask.side_effect = resolve
+    approved, _ = await coordinator.review(context, CODE_REVIEW_SCHEMA, "reviewer", AsyncMock())
+    assert approved["resolutions"][0]["code"] == item["code"]

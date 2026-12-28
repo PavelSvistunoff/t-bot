@@ -4,9 +4,9 @@ from collections.abc import Awaitable, Callable
 from t_bot.development_supervisor import SUPERVISOR_SCHEMA, DevelopmentSupervisor, validate_advice
 from t_bot.errors import BotError
 from t_bot.qa_expectations import artifact_fingerprint
+from t_bot.review_references import ReviewReferences
 from t_bot.team_evidence import (
     MAX_REVIEW_OBJECTIONS,
-    REVIEW_RESOLUTIONS_SCHEMA,
     anchored_review_objections,
     evidence_examples,
     validate_review_justifications,
@@ -188,20 +188,17 @@ class ReviewCoordinator:
         context = {**context, "user_request": self._request}
         assessment = {**context, **(supervision_context or {})}
         objections = self._objections_for(context)
-        schema = {
-            **schema,
-            "properties": {
-                **schema.get("properties", {}),
-                "resolutions": REVIEW_RESOLUTIONS_SCHEMA,
-            },
-        }
+        references = ReviewReferences(context)
+        schema = references.schema(schema)
+        prompt = references.prompt(context)
 
         async def checked(review: dict) -> None:
+            review.update(references.resolve(review))
             await self._verify_review(review, context, phase, check, objections)
 
         review = await self._roles.ask(
             "Reviewer",
-            json.dumps(objections.review_context(context)),
+            json.dumps(objections.review_context(prompt), ensure_ascii=False),
             schema,
             phase,
             check=checked,
@@ -244,7 +241,8 @@ class ReviewCoordinator:
             review = await self._roles.ask(
                 "Reviewer",
                 json.dumps(
-                    objections.review_context(_reviewer_repair_context(context, advice["evidence"]))
+                    objections.review_context(_reviewer_repair_context(prompt, advice["evidence"])),
+                    ensure_ascii=False,
                 ),
                 schema,
                 "reviewer_rework",

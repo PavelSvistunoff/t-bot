@@ -15,6 +15,7 @@ from t_bot.extension_generation import GenerationContract
 from t_bot.image_quality import IMAGE_SUFFIXES, image_contract, random_image_request
 from t_bot.manifest import Manifest
 from t_bot.qa_expectations import math_expressions, math_semantics
+from t_bot.qa_suite import MAX_TEST_BYTES
 from t_bot.sandbox import Sandbox
 
 
@@ -138,11 +139,11 @@ class ExtensionValidation:
         """Execute the suite against a separate copy in the QA sandbox."""
         candidate = Manifest.model_validate(generated["manifest"])
         try:
-            if len(tests.encode()) > 32000:
+            if len(tests.encode()) > MAX_TEST_BYTES:
                 return {
                     "passed": False,
                     "target": "qa",
-                    "feedback": "QA-тести перевищують 32000 байтів.",
+                    "feedback": f"QA-тести перевищують {MAX_TEST_BYTES} байтів.",
                 }
             try:
                 ast.parse(tests)
