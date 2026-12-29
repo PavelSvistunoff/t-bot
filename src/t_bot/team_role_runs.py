@@ -6,8 +6,23 @@ from t_bot.config import Settings
 from t_bot.developer_recovery import syntax_repair_context
 from t_bot.development_progress import DevelopmentEvent, ProgressReporter
 from t_bot.errors import BotError, QaRepairConflict
-from t_bot.team_agents import RoleAgents
+from t_bot.team_agents import RoleAgents, role_instruction
+from t_bot.team_artifacts import ArtifactError, ArtifactRef, ArtifactStore
 from t_bot.team_evidence import EvidenceError
+
+_ROLE_INPUTS = {
+    "pm_draft": ("request",),
+    "analyst_plan": ("request", "role:pm_draft"),
+    "analyst_revision": ("request", "role:pm_draft", "role:analyst_plan", "research"),
+    "pm_final": ("request", "role:pm_draft", "role:analyst_revision"),
+    "pm_contract": ("request", "role:pm_final"),
+    "pm_revision": ("request", "specification", "feedback"),
+    "developer": ("request", "specification", "feedback", "developer-attempt"),
+    "qa_write": ("request", "specification", "candidate", "feedback", "tests"),
+    "qa_triage": ("request", "specification", "candidate", "tests", "execution"),
+    "reviewer": ("request", "specification", "candidate"),
+    "supervisor": ("request", "specification", "candidate", "execution"),
+}
 
 
 def _decision_detail(result: dict) -> str:
@@ -44,11 +59,13 @@ class RunJournal:
         report: dict,
         reporter: ProgressReporter,
         save: Callable[[dict], Awaitable[None]],
+        artifacts: ArtifactStore | None = None,
     ):
         self._report = report
         self.reporter = reporter
         self._save = save
         self._milestone = 0
+        self._artifacts = artifacts
 
     @property
     def build_id(self) -> str:
@@ -89,9 +106,11 @@ class RunJournal:
 
     async def record_rework(
         self, target: str, feedback: dict, round_number: int, *, label: str
-    ) -> None:
+    ) -> dict:
+        feedback = await self.publish("rework-feedback", feedback, handoff="feedback")
         await self.record("Rework", {"target": target, "round": round_number, "feedback": feedback})
         self.emit_rework(round_number, label)
+        return feedback
 
     async def reserve_role_call(self, role: str, max_calls: int) -> None:
         if self._report["calls"] >= max_calls:
@@ -100,10 +119,65 @@ class RunJournal:
         self._report["stage"] = role
         await self._save(self._report)
 
-    async def record_specification(self, specification: dict) -> None:
+    def _heads(self) -> dict[str, ArtifactRef]:
+        return self._report.setdefault("artifact_heads", {})
+
+    def _dependencies(self, names: tuple[str, ...]) -> dict[str, str]:
+        heads = self._heads()
+        return {name: heads[name]["id"] for name in names if name in heads}
+
+    async def publish(
+        self,
+        kind: str,
+        payload: dict,
+        *,
+        handoff: str | None = None,
+        inputs: tuple[str, ...] = (),
+    ) -> dict:
+        """Persist first, then consume the completed immutable artifact.
+
+        The report is a compatible audit index, not an alternative producer.
+        """
+        if self._artifacts is None:
+            return payload
+        reference = await self._artifacts.publish(kind, payload, inputs=self._dependencies(inputs))
+        loaded = await self._artifacts.load(reference)
+        self._report.setdefault("artifacts", []).append(reference)
+        if handoff is not None:
+            self._heads()[handoff] = reference
+        await self._save(self._report)
+        return loaded
+
+    async def handoff(self, name: str, fallback: dict) -> dict:
+        if self._artifacts is None:
+            return fallback
+        reference = self._heads().get(name)
+        if reference is None:
+            raise ArtifactError(f"Відсутній артефакт етапу: {name}.")
+        return await self._artifacts.load(reference)
+
+    async def require_tested_handoff(self, outcome: dict) -> None:
+        """Do not approve a different version than the one actually tested."""
+        if self._artifacts is None:
+            return
+        execution = self._heads().get("execution")
+        expected = self._dependencies(("specification", "candidate", "tests"))
+        if len(expected) != 3 or execution is None or execution["inputs"] != expected:
+            raise ArtifactError("QA перевіряв іншу версію ТЗ, коду або тестів.")
+        if outcome.get("passed") is not True or await self._artifacts.load(execution) != outcome:
+            raise ArtifactError("Результат QA не відповідає перевіреному артефакту.")
+
+    async def record_specification(self, specification: dict) -> dict:
+        specification = await self.publish(
+            "specification",
+            specification,
+            handoff="specification",
+            inputs=("role:pm_final", "role:pm_revision", "role:pm_contract"),
+        )
         self._report["final_spec"] = specification
         self._report.setdefault("spec_revisions", []).append(copy.deepcopy(specification))
         await self._save(self._report)
+        return specification
 
     async def checkpoint(self, **fields: object) -> None:
         self._report.update(fields)
@@ -216,14 +290,34 @@ class RoleRunner:
                 attempts,
             )
             self.journal.reporter.emit(event)
+            retry_feedback = _retry_feedback(errors, context, retry_context, rejected_source)
+            inputs = await self.journal.publish(
+                f"{phase}-input",
+                {
+                    "role": role,
+                    "model": selected,
+                    "attempt": attempt + 1,
+                    "context": context + retry_feedback,
+                    "instruction": role_instruction(role),
+                    "schema": schema,
+                },
+                handoff=f"role-input:{phase}",
+                inputs=_ROLE_INPUTS.get(phase, ("request", "specification")),
+            )
             try:
                 async with asyncio.timeout(self.settings.model_timeout_seconds):
-                    retry_feedback = _retry_feedback(
-                        errors, context, retry_context, rejected_source
-                    )
                     result = await self.journal.reporter.wait(
-                        self.roles.ask(role, selected, context + retry_feedback, schema), event
+                        self.roles.ask(
+                            inputs["role"], inputs["model"], inputs["context"], inputs["schema"]
+                        ),
+                        event,
                     )
+                result = await self.journal.publish(
+                    f"{phase}-proposal",
+                    result,
+                    handoff=f"role-proposal:{phase}",
+                    inputs=(f"role-input:{phase}",),
+                )
                 await self.journal.record(role, {"model": selected, "output": result})
                 if check is not None:
                     await check(result)
@@ -239,12 +333,20 @@ class RoleRunner:
                             ),
                         },
                     )
+                result = await self.journal.publish(
+                    f"{phase}-output",
+                    result,
+                    handoff=f"role:{phase}",
+                    inputs=(f"role-proposal:{phase}",),
+                )
                 self.journal.reporter.emit(
                     DevelopmentEvent(
                         phase, "completed", self.journal.build_id, detail=_decision_detail(result)
                     )
                 )
                 return result
+            except ArtifactError:
+                raise
             except (BotError, ValueError, TimeoutError) as exc:
                 self.journal.reporter.emit(
                     DevelopmentEvent(
@@ -271,6 +373,11 @@ class RoleRunner:
                         "error": errors[-1],
                         "response": getattr(exc, "response", ""),
                     },
+                )
+                await self.journal.publish(
+                    f"{phase}-rejected",
+                    {"error": errors[-1], "response": getattr(exc, "response", "")},
+                    inputs=(f"role-input:{phase}",),
                 )
                 failure_key = exc.failure_kind if isinstance(exc, EvidenceError) else errors[-1]
                 failure_counts[failure_key] = failure_counts.get(failure_key, 0) + 1

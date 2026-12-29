@@ -15,6 +15,7 @@ from t_bot.image_quality import image_contract
 from t_bot.qa_suite import QA_SCHEMA as QA_SCHEMA
 from t_bot.qa_suite import QaSuiteDraft
 from t_bot.research_sources import research_passages
+from t_bot.team_artifacts import ArtifactError
 from t_bot.team_evidence import EVIDENCE_SCHEMA
 from t_bot.tool_contract import (
     COMPACT_CONTRACT_SCHEMA,
@@ -253,7 +254,14 @@ class _RoleCall(Protocol):
 class RoleStages:
     """Build role-specific prompts; the caller owns deadlines, retries and checkpoints."""
 
-    def __init__(self, request: str, ask_role: _RoleCall, *, kind: str = "tool"):
+    def __init__(
+        self,
+        request: str,
+        ask_role: _RoleCall,
+        *,
+        kind: str = "tool",
+        read_artifact: Callable[[str, dict], Awaitable[dict]] | None = None,
+    ):
         self._constraints = {}
         self._kind = kind
         self._developer_schema: dict = {}
@@ -273,6 +281,12 @@ class RoleStages:
             )
         self._request = request
         self._ask = ask_role
+        self._read_artifact = read_artifact
+
+    async def _read(self, name: str, fallback: dict) -> dict:
+        if self._read_artifact is None:
+            return fallback
+        return await self._read_artifact(name, fallback)
 
     def set_developer_schema(self, schema: dict) -> None:
         self._developer_schema = schema
@@ -323,6 +337,7 @@ class RoleStages:
             SPEC_SCHEMA,
             "pm_draft",
         )
+        draft = await self._read("role:pm_draft", draft)
         plan = await self._ask(
             "Analyst",
             "Plan official documentation searches:\n"
@@ -330,6 +345,7 @@ class RoleStages:
             QUERY_SCHEMA,
             "analyst_plan",
         )
+        plan = await self._read("role:analyst_plan", plan)
         research, pages = await gather_evidence(plan["queries"])
         passages = research_passages(pages, "\n".join([self._request, *plan["queries"]]))
 
@@ -367,6 +383,8 @@ class RoleStages:
             check=recovery.check,
             retry_context=recovery.prompt,
         )
+        draft = await self._read("role:pm_draft", draft)
+        analysis = await self._read("role:analyst_revision", analysis)
         return await self._finalize_specification(draft, analysis)
 
     def _final_context(self, draft: dict, analysis: dict) -> dict:
@@ -416,6 +434,8 @@ class RoleStages:
                 check=check_final,
                 max_attempts=2,
             )
+        except ArtifactError:
+            raise
         except BotError as exc:
             if not str(exc).startswith("PM:"):
                 raise
@@ -498,6 +518,8 @@ class RoleStages:
                 max_attempts=2,
             )
             return result["tool_contract"]
+        except ArtifactError:
+            raise
         except BotError as exc:
             if not str(exc).startswith("PM:") or fixed_tool_fields(self._developer_schema):
                 raise
@@ -724,6 +746,8 @@ class RoleStages:
                 if "source" in response and "manifest" in response:
                     return response
                 return patch.apply(response)
+            except ArtifactError:
+                raise
             except BotError as exc:
                 context += "\nTargeted edit failed; repair the same source: " + str(exc)[:500]
         return await self._ask(

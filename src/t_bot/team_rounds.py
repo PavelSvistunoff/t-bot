@@ -18,6 +18,7 @@ from t_bot.qa_expectations import (
     artifact_fingerprint,
     audit_specification,
 )
+from t_bot.team_artifacts import ArtifactError
 from t_bot.team_review import ReviewCoordinator
 from t_bot.team_role_runs import RoleRunner, RunJournal
 from t_bot.team_stages import (
@@ -46,12 +47,24 @@ class DevelopmentRounds:
         round_number: int,
     ) -> bool:
         """Store the attempt separately; restore the last valid candidate on rejection."""
+        proposal = await journal.publish(
+            "developer-candidate",
+            proposal,
+            handoff="developer-attempt",
+            inputs=("specification", "role:developer"),
+        )
         await journal.checkpoint(attempt_candidate=proposal)
         journal.reporter.emit(DevelopmentEvent("validation", "started", journal.build_id))
         try:
             check_candidate_contract(state.specification, proposal)
             state.candidate = await validate(proposal)
             check_candidate_contract(state.specification, state.candidate)
+            state.candidate = await journal.publish(
+                "validated-candidate",
+                state.candidate,
+                handoff="candidate",
+                inputs=("developer-attempt", "specification"),
+            )
             state.last_valid_candidate = copy.deepcopy(state.candidate)
             state.developer_recovery.clear_candidate()
             await journal.checkpoint(
@@ -64,6 +77,8 @@ class DevelopmentRounds:
             )
             await journal.advance_progress(1, "candidate_validated")
             journal.reporter.emit(DevelopmentEvent("validation", "completed", journal.build_id))
+        except ArtifactError:
+            raise
         except (BotError, ValueError, OSError) as exc:
             state.candidate = copy.deepcopy(state.last_valid_candidate)
             state.feedback = {"validation_error": str(exc)[-3000:]}
@@ -74,6 +89,12 @@ class DevelopmentRounds:
             )
             if isinstance(exc, ContractMismatch):
                 state.feedback["target"] = "developer"
+            state.feedback = await journal.publish(
+                "validation-failure",
+                state.feedback,
+                handoff="feedback",
+                inputs=("developer-attempt",),
+            )
             await journal.record(
                 "Validation",
                 state.feedback,
@@ -101,6 +122,9 @@ class DevelopmentRounds:
         journal: RunJournal,
     ) -> dict:
         """Record approval without installing or activating the candidate."""
+        await journal.require_tested_handoff(qa.execution)
+        state.candidate = await journal.handoff("candidate", state.candidate)
+        state.tests = (await journal.handoff("tests", {"tests": state.tests}))["tests"]
         await journal.record(
             "SupervisorDecision",
             {
@@ -109,6 +133,12 @@ class DevelopmentRounds:
                 "reason": "Тести пройшли; QA та Reviewer схвалили результат.",
                 "tests_run": qa.execution["tests_run"],
             },
+        )
+        await journal.publish(
+            "build-approval",
+            {"decision": "approved", "tests_run": qa.execution["tests_run"]},
+            handoff="approval",
+            inputs=("specification", "candidate", "tests", "execution", "qa-assessment", "review"),
         )
         await journal.checkpoint(
             status="approved", stage="completed", candidate=state.candidate, tests=state.tests
@@ -196,10 +226,25 @@ class DevelopmentRounds:
         execute_tests: Callable[[dict, str], Awaitable[dict]],
         journal: RunJournal,
     ) -> tuple[dict, dict]:
+        state.specification = await journal.handoff("specification", state.specification)
+        state.candidate = await journal.handoff("candidate", state.candidate)
+        suite = await journal.publish(
+            "qa-suite",
+            {"tests": state.tests},
+            handoff="tests",
+            inputs=("specification", "role:qa_write"),
+        )
+        state.tests = suite["tests"]
         await journal.checkpoint(candidate=state.candidate, tests=state.tests)
         contract = image_contract(request, state.specification)
         journal.reporter.emit(DevelopmentEvent("qa_execute", "started", journal.build_id))
         execution = await execute_tests(state.candidate, state.tests)
+        execution = await journal.publish(
+            "qa-execution",
+            execution,
+            handoff="execution",
+            inputs=("specification", "candidate", "tests"),
+        )
         await journal.record("QAExecution", execution)
         if execution.get("tests_run", 0) > 0:
             await journal.advance_progress(2, "tests_executed")
@@ -264,6 +309,9 @@ class DevelopmentRounds:
             )
         )
         state.start_fresh_candidate()
+        state.feedback = await journal.publish(
+            "recovery-feedback", state.feedback, handoff="feedback", inputs=("execution",)
+        )
         return True
 
     async def complete_qa_round(
@@ -294,12 +342,17 @@ class DevelopmentRounds:
                 phase="qa_execution",
             )
             state.feedback = qa.feedback
-            await journal.record_rework(
+            state.feedback = await journal.record_rework(
                 state.target, state.feedback, round_number, label=qa.rework_label(state.target)
             )
             return None
 
+        state.specification = await journal.handoff("specification", state.specification)
+        state.candidate = await journal.handoff("candidate", state.candidate)
         review, review_route = await self._review_candidate_code(reviewer, state, qa, triage)
+        review = await journal.publish(
+            "code-review", review, handoff="review", inputs=("specification", "candidate")
+        )
         state.feedback = {**qa.feedback, "review": review}
         if supervisor.may_activate(execution, triage, review):
             return await self._approve_candidate(state, qa, review, journal)
@@ -315,7 +368,7 @@ class DevelopmentRounds:
             tests=state.tests,
             phase="code_review",
         )
-        await journal.record_rework(
+        state.feedback = await journal.record_rework(
             state.target, state.feedback, round_number, label=_REWORK_LABELS[state.target]
         )
         return None

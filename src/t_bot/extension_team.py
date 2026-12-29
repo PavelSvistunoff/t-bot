@@ -24,12 +24,14 @@ from t_bot.research_sources import (
 )
 from t_bot.spec_approval import SpecReview, pause_deadline
 from t_bot.team_agents import RoleAgents
+from t_bot.team_artifacts import ArtifactStore
 from t_bot.team_review import ReviewCoordinator
 from t_bot.team_role_runs import RoleRunner, RunJournal
 from t_bot.team_rounds import DevelopmentRounds
 from t_bot.team_stages import QA_SCHEMA as QA_SCHEMA
 from t_bot.team_stages import SPEC_SCHEMA as SPEC_SCHEMA
 from t_bot.team_stages import (
+    QaAssessment,
     RoleStages,
     RoundState,
 )
@@ -211,12 +213,43 @@ class ExtensionTeam:
         if "tool_contract" in approved:
             validate_tool_contract(approved["tool_contract"], developer_schema)
         if approved != state.specification:
-            await journal.record_specification(approved)
+            approved = await journal.record_specification(approved)
             state.apply_specification_revision(approved)
             state.candidate = {}
-            state.feedback = {}
+            state.feedback = await journal.publish("approval-feedback", {}, handoff="feedback")
+        approved = await journal.publish(
+            "approved-specification", approved, handoff="specification"
+        )
+        state.specification = approved
         await journal.record("UserApproval", {"approved": True, "specification": approved})
         return approved
+
+    @staticmethod
+    async def _load_round_inputs(state: RoundState, journal: RunJournal) -> None:
+        state.specification = await journal.handoff("specification", state.specification)
+        state.feedback = await journal.handoff("feedback", state.feedback)
+        if state.candidate:
+            state.candidate = await journal.handoff("candidate", state.candidate)
+        recovery = state.developer_recovery
+        if recovery.rejected:
+            rejected = await journal.handoff("developer-attempt", recovery.rejected)
+            recovery.rejected = {key: rejected[key] for key in ("source", "manifest")}
+
+    @staticmethod
+    async def _load_qa_inputs(state: RoundState, journal: RunJournal) -> None:
+        state.candidate = await journal.handoff("candidate", state.candidate)
+        if state.tests:
+            state.tests = (await journal.handoff("tests", {"tests": state.tests}))["tests"]
+
+    @staticmethod
+    async def _save_assessment(qa: QaAssessment, journal: RunJournal) -> QaAssessment:
+        assessment = await journal.publish(
+            "qa-assessment",
+            {"execution": qa.execution, "image_contract": qa.image_contract, "triage": qa.triage},
+            handoff="qa-assessment",
+            inputs=("execution", "role:qa_triage"),
+        )
+        return QaAssessment(**assessment)
 
     async def run(
         self,
@@ -250,7 +283,9 @@ class ExtensionTeam:
         reporter = ProgressReporter(progress)
         reporter.emit(DevelopmentEvent("pipeline", "started", report["id"]))
 
-        journal = RunJournal(report, reporter, self.save)
+        journal = RunJournal(
+            report, reporter, self.save, ArtifactStore(self.directory / report["id"])
+        )
         record = journal.record
         role_runner = RoleRunner(self.roles, self.settings, model, journal)
         ask_role = role_runner.ask
@@ -269,29 +304,57 @@ class ExtensionTeam:
         async def execute_qa_suite(state: RoundState) -> tuple[dict, dict]:
             return await self.rounds.execute_qa_suite(request, state, execute_tests, journal)
 
-        stages = RoleStages(request, ask_role, kind=kind)
-
         async def gather_evidence(queries: list[str]) -> tuple[list[dict], list[dict]]:
-            return await self._research(request, queries, report["id"], reporter, record)
+            research, pages = await self._research(request, queries, report["id"], reporter, record)
+            evidence = await journal.publish(
+                "research-evidence",
+                {"research": research, "pages": pages},
+                handoff="research",
+                inputs=("role:analyst_plan",),
+            )
+            return evidence["research"], evidence["pages"]
 
         async with self._pipeline_deadline(report, journal) as deadline:
+            original = await journal.publish(
+                "request",
+                {
+                    "request": request,
+                    "extension_id": extension_id,
+                    "kind": kind,
+                    "developer_context": developer_context,
+                    "schema": developer_schema,
+                },
+                handoff="request",
+            )
+            stages = RoleStages(
+                original["request"], ask_role, kind=kind, read_artifact=journal.handoff
+            )
+            developer_context = original["developer_context"]
+            developer_schema = original["schema"]
             clean_code = await asyncio.to_thread(
                 _read_developer_rules, self.settings.extension_developer_rules_file
             )
             final_spec = await stages.prepare_initial_specification(
                 developer_context, gather_evidence, developer_schema
             )
-            await journal.record_specification(final_spec)
+            final_spec = await journal.record_specification(final_spec)
             specification_audit = audit_specification(request, final_spec)
+            specification_audit = await journal.publish(
+                "specification-audit", specification_audit, inputs=("specification",)
+            )
             await record("SpecificationAudit", specification_audit)
             state = RoundState.from_specification_audit(final_spec, specification_audit)
+            state.feedback = await journal.publish(
+                "initial-feedback", state.feedback, handoff="feedback", inputs=("specification",)
+            )
             needs_approval = True
             async for round_plan in self.rounds.round_schedule(state, role_runner, journal):
+                await self._load_round_inputs(state, journal)
                 if state.target == "pm":
                     specification = await stages.revise_specification(
                         state.specification, state.feedback, check_specification
                     )
-                    await journal.record_specification(specification)
+                    specification = await journal.record_specification(specification)
                     state.apply_specification_revision(specification)
                     needs_approval = True
 
@@ -301,7 +364,9 @@ class ExtensionTeam:
                     )
                     request = approved_spec["objective"]
                     # Keep the original user's intent alongside the approved, editable spec.
-                    stages = RoleStages(report["request"], ask_role, kind=kind)
+                    stages = RoleStages(
+                        report["request"], ask_role, kind=kind, read_artifact=journal.handoff
+                    )
                     stages.set_developer_schema(developer_schema)
                     reviewer = ReviewCoordinator(
                         report["request"], supervisor, role_runner, journal
@@ -329,6 +394,7 @@ class ExtensionTeam:
                     ):
                         continue
 
+                await self._load_qa_inputs(state, journal)
                 qa = await stages.assess_qa(
                     state,
                     execute_qa_suite,
@@ -336,6 +402,7 @@ class ExtensionTeam:
                     preferred_model=round_plan.qa_model,
                     failed_triage_model=round_plan.qa_triage_model,
                 )
+                qa = await self._save_assessment(qa, journal)
                 approved = await self.rounds.complete_qa_round(
                     state, qa, round_plan.number, supervisor, reviewer, journal
                 )

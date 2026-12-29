@@ -180,6 +180,27 @@ async def test_team_exhaustion_keeps_artifacts_without_activation(
     assert report["status"] == "failed" and report["candidate"] == artifact()
     assert report["tests"] == TESTS and not extensions.records()
     assert execute.await_count == 2
+    artifacts = extensions.team.directory / report["id"] / "artifacts"
+    assert artifacts.is_dir()
+    assert report["artifact_heads"]["execution"]["inputs"] == {
+        name: report["artifact_heads"][name]["id"]
+        for name in ("specification", "candidate", "tests")
+    }
+    for role in (
+        "pm_draft",
+        "analyst_plan",
+        "analyst_revision",
+        "pm_final",
+        "developer",
+        "qa_write",
+        "qa_triage",
+    ):
+        reference = report["artifact_heads"][f"role:{role}"]
+        assert (artifacts / f"{reference['kind']}--{reference['id']}" / "artifact.json").is_file()
+    assert len(list(artifacts.glob("developer-candidate--*/extension.py"))) == 2
+    assert len(list(artifacts.glob("qa-execution--*/data.json"))) == 2
+    assert all(path.read_text() == TESTS for path in artifacts.glob("qa-suite--*/tests.py"))
+    assert "approval" not in report["artifact_heads"]
     with pytest.raises(BotError):
         extensions.team.report(report["id"], 99)
 
@@ -524,6 +545,14 @@ async def test_fresh_implementation_after_executed_qa_failure(
         report = team.report(result["team_run_id"], 1)
         assert report["candidate"]["source"] == SOURCE
         assert report["status"] == "approved"
+        heads = report["artifact_heads"]
+        assert heads["approval"]["inputs"]["candidate"] == heads["candidate"]["id"]
+        assert heads["approval"]["inputs"]["execution"] == heads["execution"]["id"]
+        assert heads["execution"]["inputs"]["candidate"] == heads["candidate"]["id"]
+        artifact_root = team.directory / report["id"] / "artifacts"
+        assert {
+            path.read_text() for path in artifact_root.glob("validated-candidate--*/extension.py")
+        } == {SOURCE, SOURCE.replace("number * 2}", "number * 2 + 1}")}
     else:
         with pytest.raises(TeamFailure) as failed:
             await team.run(**args)
