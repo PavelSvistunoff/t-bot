@@ -198,7 +198,16 @@ async def test_team_exhaustion_keeps_artifacts_without_activation(
         assert f"role:{role}" in report["artifact_heads"]
     assert (artifacts / "extension.py").read_text() == SOURCE
     assert (artifacts / "tests.py").read_text() == TESTS
-    assert json.loads((artifacts / "stage-qa-execution.json").read_text())["passed"] is False
+    assert {path.name for path in artifacts.iterdir()} == {
+        "specification.md",
+        "extension.py",
+        "manifest.json",
+        "tests.py",
+    }
+    assert any(
+        event["stage"] == "QAExecution" and not event["data"]["passed"]
+        for event in report["events"]
+    )
     files = [path.read_bytes() for path in artifacts.iterdir()]
     assert len(files) == len(set(files))
     assert "approval" not in report["artifact_heads"]
@@ -295,6 +304,9 @@ async def test_team_timeout_is_reported_and_bad_checkpoints_do_not_break_recover
         await extensions.create("Double", "tool", "doubler", "root", "", 1)
     report = extensions.team.report(failed.value.report["id"], 1)
     assert report["status"] == "failed" and "час" in report["error"]
+    assert not list((settings.extensions_dir / "doubler").glob("*"))
+    run = extensions.team.directory / report["id"]
+    assert list(run.iterdir()) == [run / "report.json"]
     directory = extensions.team.directory / ("a" * 32)
     directory.mkdir()
     (directory / "report.json").write_text("not JSON")

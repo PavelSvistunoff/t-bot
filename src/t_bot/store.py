@@ -57,10 +57,14 @@ class Store:
                 id TEXT PRIMARY KEY, manifest TEXT NOT NULL,
                 active INTEGER NOT NULL DEFAULT 0, deleted INTEGER NOT NULL DEFAULT 0);
             CREATE TABLE IF NOT EXISTS extension_edits(
-                id TEXT PRIMARY KEY, source BLOB, manifest BLOB, tests BLOB);
+                id TEXT PRIMARY KEY, source BLOB, manifest BLOB, tests BLOB, specification BLOB);
             CREATE UNIQUE INDEX IF NOT EXISTS one_active_extension
                 ON extensions(id) WHERE active=1;
         """)
+        with self.transaction() as db:
+            columns = {row["name"] for row in db.execute("PRAGMA table_info(extension_edits)")}
+            if "specification" not in columns:
+                db.execute("ALTER TABLE extension_edits ADD COLUMN specification BLOB")
         self._migrate_outbox()
         self.connection.executescript("""
             CREATE INDEX IF NOT EXISTS outbox_pending

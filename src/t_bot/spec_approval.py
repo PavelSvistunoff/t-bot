@@ -12,19 +12,12 @@ import jsonschema
 
 from t_bot.errors import BotError
 from t_bot.store import Store
+from t_bot.team_artifacts import SECTIONS
 from t_bot.team_stages import SPEC_SCHEMA
 from t_bot.tool_contract import validate_tool_contract
 
 SpecReview = Callable[[dict], Awaitable[dict]]
 
-SECTIONS = {
-    "1": ("objective", "Мета"),
-    "2": ("requirements", "Вимоги"),
-    "3": ("acceptance_criteria", "Критерії приймання"),
-    "4": ("happy_path", "Успішні сценарії"),
-    "5": ("failure_path", "Обробка помилок"),
-    "6": ("tool_contract", "Публічний контракт (JSON)"),
-}
 APPROVAL_SECONDS = 900
 
 

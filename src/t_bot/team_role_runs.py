@@ -1,6 +1,5 @@
 import asyncio
 import copy
-import hashlib
 import json
 from collections.abc import Awaitable, Callable
 
@@ -8,7 +7,7 @@ from t_bot.config import Settings
 from t_bot.developer_recovery import syntax_repair_context
 from t_bot.development_progress import DevelopmentEvent, ProgressReporter
 from t_bot.errors import BotError, QaRepairConflict
-from t_bot.team_agents import RoleAgents, role_instruction
+from t_bot.team_agents import RoleAgents
 from t_bot.team_artifacts import ArtifactError, ArtifactRef, ArtifactStore
 from t_bot.team_evidence import EvidenceError
 
@@ -158,6 +157,7 @@ class RunJournal:
         files = await self._artifacts.working_copy()
         if "specification" in self._heads():
             spec = await self.handoff("specification", {})
+            files.pop("specification.md", None)
             files["specification.json"] = json.dumps(spec, ensure_ascii=False)
         return files
 
@@ -172,31 +172,10 @@ class RunJournal:
         """Опублікувати файли й передати перевірений результат наступному етапу."""
         if self._artifacts is None:
             return payload
-        # Лише хост переносить пропозиції в робочі файли після обробки відповіді.
-        if (
-            handoff
-            and handoff.startswith(("role:", "role-proposal:"))
-            and (
-                "manifest" in payload
-                or isinstance(payload.get("source"), str)
-                or isinstance(payload.get("tests"), str)
-            )
-        ):
-            encoded = json.dumps(payload, ensure_ascii=False, allow_nan=False).encode()
-            receipt = {"response_sha256": hashlib.sha256(encoded).hexdigest()}
-            await self._publish_files(kind, receipt, handoff, inputs)
-            return json.loads(encoded)
-        return await self._publish_files(kind, payload, handoff, inputs)
-
-    async def _publish_files(
-        self, kind: str, payload: dict, handoff: str | None, inputs: tuple[str, ...]
-    ) -> dict:
-        assert self._artifacts is not None
         reference = await self._artifacts.publish(kind, payload, inputs=self._dependencies(inputs))
         loaded = await self._artifacts.load(reference)
         if handoff is not None:
             self._heads()[handoff] = reference
-        await self._save(self._report)
         return loaded
 
     async def handoff(self, name: str, fallback: dict) -> dict:
@@ -342,40 +321,23 @@ class RoleRunner:
             )
             self.journal.reporter.emit(event)
             retry_feedback = _retry_feedback(errors, context, retry_context, rejected_source)
-            inputs = await self.journal.publish(
-                f"{phase}-input",
-                {
-                    "role": role,
-                    "model": selected,
-                    "attempt": attempt + 1,
-                    "context": context + retry_feedback,
-                    "instruction": role_instruction(role),
-                    "schema": schema,
-                },
-                handoff=f"role-input:{phase}",
-                inputs=_ROLE_INPUTS.get(phase, ("request", "specification")),
-            )
             working_copy = await self.journal.working_copy()
             try:
                 async with asyncio.timeout(self.settings.model_timeout_seconds):
                     result = await self.journal.reporter.wait(
                         self.roles.ask(
-                            inputs["role"],
-                            inputs["model"],
-                            _role_context(role, inputs["context"], working_copy),
-                            inputs["schema"],
+                            role,
+                            selected,
+                            _role_context(role, context + retry_feedback, working_copy),
+                            schema,
                         ),
                         event,
                     )
                 if await self.journal.working_copy() != working_copy:
                     raise ArtifactError("Робоча копія змінилася під час виконання ролі.")
-                result = await self.journal.publish(
-                    f"{phase}-proposal",
-                    result,
-                    handoff=f"role-proposal:{phase}",
-                    inputs=(f"role-input:{phase}",),
+                await self.journal.record(
+                    role, {"model": selected, "output": copy.deepcopy(result)}
                 )
-                await self.journal.record(role, {"model": selected, "output": result})
                 if check is not None:
                     await check(result)
                 if phase == "analyst_revision":
@@ -394,7 +356,7 @@ class RoleRunner:
                     f"{phase}-output",
                     result,
                     handoff=f"role:{phase}",
-                    inputs=(f"role-proposal:{phase}",),
+                    inputs=_ROLE_INPUTS.get(phase, ("request", "specification")),
                 )
                 self.journal.reporter.emit(
                     DevelopmentEvent(
@@ -430,11 +392,6 @@ class RoleRunner:
                         "error": errors[-1],
                         "response": getattr(exc, "response", ""),
                     },
-                )
-                await self.journal.publish(
-                    f"{phase}-rejected",
-                    {"error": errors[-1], "response": getattr(exc, "response", "")},
-                    inputs=(f"role-input:{phase}",),
                 )
                 failure_key = exc.failure_kind if isinstance(exc, EvidenceError) else errors[-1]
                 failure_counts[failure_key] = failure_counts.get(failure_key, 0) + 1

@@ -121,6 +121,12 @@ async def test_adk_updates_installed_tool_in_place(components, settings, monkeyp
     assert (directory / "tests.py").read_text() == new_tests
     assert {p.name for p in directory.glob("*.py")} == {"extension.py", "tests.py"}
     assert list(directory.glob("*manifest.json")) == [directory / "manifest.json"]
+    assert {path.name for path in directory.iterdir()} == {
+        "specification.md",
+        "extension.py",
+        "manifest.json",
+        "tests.py",
+    }
     files = [path.read_bytes() for path in directory.iterdir()]
     assert len(files) == len(set(files))
     assert not (extensions.team.directory / current.build_id / "artifacts").exists()

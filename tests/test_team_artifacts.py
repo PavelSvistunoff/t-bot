@@ -13,20 +13,13 @@ async def test_shared_files_round_trip_and_replace_stale_handoffs(tmp_path):
     original = {
         "source": "def invoke(payload):\r\n    return {'у': payload}\r\n",
         "manifest": {"id": "example", "version": 1},
-        "tests": "assert True\n",
-        "tool_contract": {"input_schema": {"type": "object"}},
         "notes": "Результат",
     }
-    first = await store.publish("developer", original)
+    first = await store.publish("developer-candidate", original)
     assert await store.load(first) == original
     assert (tmp_path / "extension.py").read_bytes() == original["source"].encode()
-    assert (tmp_path / "tests.py").read_bytes() == original["tests"].encode()
     assert json.loads((tmp_path / "manifest.json").read_text()) == original["manifest"]
-    assert (
-        json.loads((tmp_path / "stage-developer.tool-contract.json").read_text())
-        == original["tool_contract"]
-    )
-    second = await store.publish("developer", {**original, "source": "pass\n"})
+    second = await store.publish("developer-candidate", {**original, "source": "pass\n"})
     with pytest.raises(ArtifactError):
         await store.load(first)
     assert (await store.load(second))["source"] == "pass\n"
@@ -37,7 +30,7 @@ async def test_shared_files_round_trip_and_replace_stale_handoffs(tmp_path):
 @pytest.mark.parametrize("alteration", ["contents", "symlink", "missing"])
 async def test_corrupted_handoff_is_never_consumed(tmp_path, alteration):
     store = ArtifactStore(tmp_path)
-    reference = await store.publish("candidate", {"source": "pass\n"})
+    reference = await store.publish("developer-candidate", {"source": "pass\n"})
     path = tmp_path / "extension.py"
     if alteration == "contents":
         path.write_text("unexpected")
@@ -57,7 +50,9 @@ async def test_artifacts_are_isolated_per_build_and_host_names_only(tmp_path):
     first_root.mkdir()
     second_root.mkdir()
     first, second = ArtifactStore(first_root), ArtifactStore(second_root)
-    reference = await first.publish("role", {"source": "pass", "filename": "../outside"})
+    reference = await first.publish(
+        "developer-candidate", {"source": "pass", "filename": "../outside"}
+    )
     assert not (tmp_path / "outside").exists()
     with pytest.raises(ArtifactError):
         await second.load(reference)
@@ -87,7 +82,8 @@ async def test_journal_reads_file_not_mutated_in_memory_and_binds_qa_version(tmp
         await journal.require_tested_handoff({"passed": True})
 
 
-async def test_each_role_has_independent_inputs_and_accepted_output(tmp_path, settings):
+async def test_role_keeps_prompts_and_intermediate_outputs_in_memory(tmp_path, settings):
+    tmp_path = tmp_path / "extension"
     report = {"id": "build", "calls": 0, "events": []}
     journal = RunJournal(report, ProgressReporter(), AsyncMock(), ArtifactStore(tmp_path))
     await journal.publish("request", {"request": "A task"}, handoff="request")
@@ -102,17 +98,10 @@ async def test_each_role_has_independent_inputs_and_accepted_output(tmp_path, se
         "PM", "User context", {"type": "object"}, "pm_draft", check=normalize
     )
     assert accepted == {"objective": "Draft", "verified": True}
-    input_ref = report["artifact_heads"]["role-input:pm_draft"]
-    output_ref = report["artifact_heads"]["role:pm_draft"]
-    proposal_ref = report["artifact_heads"]["role-proposal:pm_draft"]
-    assert (tmp_path / "stage-pm_draft-input.context.txt").read_text() == "User context"
-    assert "project manager" in (tmp_path / "stage-pm_draft-input.instruction.txt").read_text()
-    assert json.loads((tmp_path / "stage-pm_draft-input.schema.json").read_text()) == {
-        "type": "object"
+    assert not tmp_path.exists()
+    assert report["artifact_heads"]["role:pm_draft"]["inputs"] == {
+        "request": report["artifact_heads"]["request"]["id"]
     }
-    assert proposal_ref["inputs"] == {"role-input:pm_draft": input_ref["id"]}
-    assert output_ref["inputs"] == {"role-proposal:pm_draft": proposal_ref["id"]}
-    assert not (await journal.handoff("role-proposal:pm_draft", {})).get("verified")
     assert await journal.handoff("role:pm_draft", {}) == accepted
     roles.ask.assert_awaited_once_with("PM", "fake", "User context", {"type": "object"})
 
@@ -139,20 +128,25 @@ async def test_artifact_io_failure_does_not_retry_model(tmp_path, settings, monk
     assert roles.ask.await_count == 1
 
 
-async def test_next_build_reuses_shared_contents_and_retires_only_managed_files(tmp_path):
-    first = ArtifactStore(tmp_path)
-    notes = tmp_path / "notes.txt"
-    notes.write_text("keep")
-    data = {"objective": "compute"}
-    await first.publish("pm_draft-output", data)
-    await first.publish("specification", data)
-    assert len(list(tmp_path.glob("stage-*.json"))) == 1
-
-    second = ArtifactStore(tmp_path)
-    current = await second.publish("pm_draft-output", data)
-    assert await second.load(current) == data
-    assert len(list(tmp_path.glob("stage-*.json"))) == 1
-    assert notes.read_text() == "keep"
+async def test_only_specification_is_written_during_planning(tmp_path):
+    store = ArtifactStore(tmp_path)
+    data = {
+        "objective": "Обчислити суму",
+        "requirements": ["Підтримати дроби"],
+        "tool_contract": {"name": "total"},
+    }
+    await store.publish("pm_draft-output", data)
+    await store.publish("research-evidence", {"pages": ["private"]})
+    assert not list(tmp_path.iterdir())
+    ref = await store.publish("specification", data)
+    path = tmp_path / "specification.md"
+    assert list(tmp_path.iterdir()) == [path]
+    text = path.read_text()
+    assert "Обчислити суму" in text and "- Підтримати дроби" in text
+    assert '"name": "total"' in text
+    path.write_text("changed")
+    with pytest.raises(ArtifactError):
+        await store.load(ref)
 
 
 async def test_only_latest_draft_is_the_working_copy(tmp_path):
@@ -169,32 +163,12 @@ async def test_only_latest_draft_is_the_working_copy(tmp_path):
     assert [file.name for file in tmp_path.glob("*.py")] == ["extension.py"]
 
 
-async def test_restart_after_interrupted_publish_preserves_unrelated_files(tmp_path, monkeypatch):
-    from t_bot import team_artifacts
-
+async def test_model_payload_cannot_write_working_files(tmp_path):
     store = ArtifactStore(tmp_path)
-    await store.publish("summary", {"step": 1})
-    original = team_artifacts.write_file
-
-    def interrupt(path, data):
-        original(path, data)
-        if path.name == "stage-summary.json":
-            raise OSError("interrupted")
-
-    with monkeypatch.context() as patch:
-        patch.setattr(team_artifacts, "write_file", interrupt)
-        with pytest.raises(ArtifactError):
-            await store.publish("summary", {"step": 2})
-
-    notes = tmp_path / "stage-notes.json"
-    notes.write_text("keep")
-    recovered = ArtifactStore(tmp_path)
-    current = await recovered.publish("summary", {"step": 3})
-    assert await recovered.load(current) == {"step": 3}
-    assert notes.read_text() == "keep"
-    with pytest.raises(ArtifactError):
-        await recovered.publish("notes", {"overwrite": True})
-    assert notes.read_text() == "keep"
+    payload = {"source": "unexpected", "manifest": {}, "tests": "unexpected"}
+    ref = await store.publish("pm_draft-output", payload)
+    assert await store.load(ref) == payload
+    assert not list(tmp_path.iterdir())
 
 
 async def test_roles_use_same_current_files_and_reviewer_stays_independent(tmp_path, settings):

@@ -11,6 +11,7 @@ from t_bot.errors import BotError
 from t_bot.store import Store
 
 FILES = ("extension.py", "manifest.json", "tests.py")
+WORKING_FILES = (*FILES, "specification.md")
 
 
 def write_file(path: Path, data: bytes | None) -> None:
@@ -63,9 +64,9 @@ class ExtensionFiles:
     def edit(self, name: str) -> Iterator[Path]:
         directory = self.directory(name)
         directory.mkdir(parents=True, exist_ok=True, mode=0o700)
-        originals = [self.read(directory / file) for file in FILES]
+        originals = [self.read(directory / file) for file in WORKING_FILES]
         with self.store.transaction() as db:
-            db.execute("INSERT INTO extension_edits VALUES (?,?,?,?)", (name, *originals))
+            db.execute("INSERT INTO extension_edits VALUES (?,?,?,?,?)", (name, *originals))
         try:
             yield directory
         finally:
@@ -73,12 +74,12 @@ class ExtensionFiles:
 
     def restore(self, name: str) -> None:
         row = self.store.connection.execute(
-            "SELECT source,manifest,tests FROM extension_edits WHERE id=?", (name,)
+            "SELECT source,manifest,tests,specification FROM extension_edits WHERE id=?", (name,)
         ).fetchone()
         if row is None:
             return
         directory = self.directory(name)
-        for file, data in zip(FILES, row, strict=True):
+        for file, data in zip(WORKING_FILES, row, strict=True):
             write_file(directory / file, data)
         with self.store.transaction() as db:
             db.execute("DELETE FROM extension_edits WHERE id=?", (name,))

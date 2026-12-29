@@ -61,11 +61,14 @@ def test_restart_restores_only_uncommitted_working_files(settings, store):
     (directory / "tests.py").write_text("unfinished")
     (directory / "notes.txt").write_text("keep")
     with store.transaction() as db:
-        db.execute("INSERT INTO extension_edits VALUES ('echo',?,?,NULL)", (SOURCE, b"{}"))
+        db.execute(
+            "INSERT INTO extension_edits VALUES ('echo',?,?,NULL,?)", (SOURCE, b"{}", b"previous")
+        )
     ExtensionFiles(settings.extensions_dir, store)
     assert (directory / "extension.py").read_bytes() == SOURCE
     assert (directory / "manifest.json").read_bytes() == b"{}"
     assert not (directory / "tests.py").exists()
+    assert (directory / "specification.md").read_bytes() == b"previous"
     assert (directory / "notes.txt").read_text() == "keep"
     assert store.connection.execute("SELECT * FROM extension_edits").fetchall() == []
 
