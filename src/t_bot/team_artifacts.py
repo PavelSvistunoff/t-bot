@@ -1,20 +1,25 @@
-"""Immutable, integrity-checked file handoffs for one extension build."""
+"""Спільні файли поточних етапів розробки одного розширення."""
 
 import hashlib
 import json
 import os
 import re
 import stat
-import tempfile
 from pathlib import Path
 from typing import TypedDict
 from uuid import uuid4
 
 from t_bot.blocking_io import run_sync_operation
 from t_bot.errors import BotError
+from t_bot.extension_files import FILES, write_file
 
 _MAX_FILE_BYTES = 4 * 1024 * 1024
 _ID = re.compile(r"[0-9a-f]{32}")
+_INDEX = "development-files.json"
+_STAGE_NAME = re.compile(
+    r"stage-[a-zA-Z0-9_-]{1,80}\.(?:json|(?:context|instruction)\.txt|"
+    r"(?:extension|tests)\.py|(?:manifest|schema|tool-contract)\.json)"
+)
 _KIND = re.compile(r"[a-zA-Z0-9_-]{1,80}")
 _TEXT_FILES = {
     "source": "extension.py",
@@ -53,11 +58,13 @@ def _encode(payload: dict) -> dict[str, bytes]:
     for field, filename in _JSON_FILES.items():
         if field in remaining:
             contents[filename] = _json_bytes(remaining.pop(field))
-    return {"data.json": _json_bytes(remaining), **contents}
+    if remaining:
+        contents["data.json"] = _json_bytes(remaining)
+    return contents
 
 
 def _decode(contents: dict[str, bytes]) -> dict:
-    result = json.loads(contents["data.json"])
+    result = json.loads(contents.get("data.json", b"{}"))
     if not isinstance(result, dict):
         raise ValueError("Expected an object artifact")
     for field, filename in _TEXT_FILES.items():
@@ -74,16 +81,6 @@ def _require_directory(path: Path) -> None:
         raise ValueError("Artifact directory must not be a symlink or special file")
 
 
-def _write_file(path: Path, contents: bytes) -> None:
-    if len(contents) > _MAX_FILE_BYTES:
-        raise ValueError("Artifact file exceeds size limit")
-    with path.open("xb") as stream:
-        stream.write(contents)
-        stream.flush()
-        os.fsync(stream.fileno())
-    path.chmod(0o600)
-
-
 def _read_file(path: Path) -> bytes:
     descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     with os.fdopen(descriptor, "rb") as stream:
@@ -95,15 +92,57 @@ def _read_file(path: Path) -> bytes:
     return contents
 
 
+def _layout(heads: dict[str, ArtifactRef]) -> dict[str, str]:
+    """Один поточний файл коду, маніфесту й тестів для всіх ролей."""
+    paths: dict[str, str] = {}
+    for reference in reversed(heads.values()):
+        for name, digest in reference["files"].items():
+            if name in FILES and name not in paths.values():
+                paths[digest] = name
+    for kind in dict.fromkeys(("specification", "qa-execution", *heads)):
+        if kind not in heads:
+            continue
+        for name, digest in heads[kind]["files"].items():
+            if name in FILES or digest in paths:
+                continue
+            paths[digest] = f"stage-{kind}.json" if name == "data.json" else f"stage-{kind}.{name}"
+    return paths
+
+
 class ArtifactStore:
-    """Publish complete stage bundles, then load exact bytes for the next stage.
+    """Хост публікує поточні результати етапів прямо в каталозі розширення."""
 
-    Paths and filenames are host-owned. A model supplies only data, never a
-    destination or a permission. Bundles are append-only within one build.
-    """
+    def __init__(self, directory: Path):
+        self.directory = directory
+        self._heads: dict[str, ArtifactRef] = {}
+        self._paths: dict[str, str] = {}
 
-    def __init__(self, build_directory: Path):
-        self.directory = build_directory / "artifacts"
+    def _previous_files(self) -> dict[str, str]:
+        """Приймаємо лише файли, записані хостом, зокрема перед збоєм процесу."""
+        try:
+            index = json.loads(_read_file(self.directory / _INDEX))
+        except FileNotFoundError:
+            return {}
+        if not isinstance(index, dict):
+            raise ValueError("Invalid development file index")
+        managed = {}
+        for name, checksums in index.items():
+            if not _STAGE_NAME.fullmatch(name) or not isinstance(checksums, list):
+                raise ValueError("Invalid stage filename or checksum list")
+            try:
+                digest = hashlib.sha256(_read_file(self.directory / name)).hexdigest()
+            except FileNotFoundError:
+                continue
+            if digest not in checksums:
+                raise ValueError("Modified stage file")
+            managed[name] = digest
+        return managed
+
+    def _read(self, digest: str) -> bytes:
+        value = _read_file(self.directory / self._paths[digest])
+        if hashlib.sha256(value).hexdigest() != digest:
+            raise ValueError("Artifact digest mismatch")
+        return value
 
     def _publish(self, kind: str, payload: dict, inputs: dict[str, str]) -> ArtifactRef:
         if not _KIND.fullmatch(kind):
@@ -117,42 +156,81 @@ class ArtifactStore:
         reference: ArtifactRef = {
             "id": uuid4().hex,
             "kind": kind,
-            "inputs": inputs,
+            "inputs": inputs.copy(),
             "files": {name: hashlib.sha256(value).hexdigest() for name, value in contents.items()},
         }
-        # The final directory becomes visible only after every file has been written.
-        with tempfile.TemporaryDirectory(prefix=".pending-", dir=self.directory) as temporary:
-            staging = Path(temporary) / "bundle"
-            staging.mkdir(mode=0o700)
-            for name, value in contents.items():
-                _write_file(staging / name, value)
-            _write_file(staging / "artifact.json", _json_bytes(reference))
-            staging.rename(self._path(reference))
-        return reference
+        heads = self._heads.copy()
+        heads.pop(kind, None)
+        heads[kind] = reference
+        paths = _layout(heads)
+        # Спершу перевіряємо всі спільні дані, які можуть змінити шлях.
+        pending = {}
+        for name, value in contents.items():
+            if len(value) > _MAX_FILE_BYTES:
+                raise ValueError("Artifact file exceeds size limit")
+            digest = reference["files"][name]
+            if digest in self._paths:
+                self._read(digest)
+            else:
+                pending[digest] = value
+        for digest, path in paths.items():
+            if digest in self._paths and self._paths[digest] != path:
+                pending[digest] = self._read(digest)
+        self._write_changes(paths, pending)
+        self._heads, self._paths = heads, paths
+        return {**reference, "files": reference["files"].copy(), "inputs": inputs.copy()}
 
-    def _path(self, reference: ArtifactRef) -> Path:
-        return self.directory / f"{reference['kind']}--{reference['id']}"
+    def _write_changes(self, paths: dict[str, str], pending: dict[str, bytes]) -> None:
+        if self._paths == paths and self._heads:
+            return
+        managed = (
+            {name: digest for digest, name in self._paths.items() if name not in FILES}
+            if self._heads
+            else self._previous_files()
+        )
+        index = {name: [digest] for digest, name in paths.items() if name not in FILES}
+        for name in index.keys() - managed.keys():
+            path = self.directory / name
+            if path.exists() or path.is_symlink():
+                raise ValueError("Stage filename already in use")
 
-    def _load(self, reference: ArtifactRef) -> dict:
-        if not _ID.fullmatch(reference["id"]) or not _KIND.fullmatch(reference["kind"]):
-            raise ValueError("Invalid artifact reference")
+        # Перед заміною фіксуємо обидва можливі стани кожного службового файла.
+        transition = {name: values.copy() for name, values in index.items()}
+        for name, digest in managed.items():
+            if digest not in transition.setdefault(name, []):
+                transition[name].append(digest)
+        write_file(self.directory / _INDEX, _json_bytes(transition))
+        for digest, data in pending.items():
+            name = paths[digest]
+            if managed.get(name) != digest:
+                write_file(self.directory / name, data)
+        for name in managed.keys() - index.keys():
+            (self.directory / name).unlink(missing_ok=True)
+        if transition != index:
+            write_file(self.directory / _INDEX, _json_bytes(index))
+
+    def _working_copy(self) -> dict[str, str]:
         _require_directory(self.directory.parent)
         _require_directory(self.directory)
-        directory = self._path(reference)
-        _require_directory(directory)
-        if json.loads(_read_file(directory / "artifact.json")) != reference:
-            raise ValueError("Artifact reference mismatch")
-        names = reference["files"]
-        allowed = {"data.json", *_TEXT_FILES.values(), *_JSON_FILES.values()}
-        if "data.json" not in names or not names.keys() <= allowed:
-            raise ValueError("Unexpected artifact files")
-        contents = {}
-        for name, digest in names.items():
-            value = _read_file(directory / name)
-            if hashlib.sha256(value).hexdigest() != digest:
-                raise ValueError("Artifact digest mismatch")
-            contents[name] = value
-        return _decode(contents)
+        return {
+            name: self._read(digest).decode("utf-8")
+            for digest, name in self._paths.items()
+            if name in FILES
+        }
+
+    async def working_copy(self) -> dict[str, str]:
+        """Прочитати робочі файли з перевіркою цілісності перед передачею ролі."""
+        try:
+            return await run_sync_operation(self._working_copy)
+        except (OSError, ValueError) as exc:
+            raise ArtifactError("Робочі файли розширення змінено або втрачено.") from exc
+
+    def _load(self, reference: ArtifactRef) -> dict:
+        if self._heads.get(reference["kind"]) != reference:
+            raise ValueError("Stale artifact reference")
+        _require_directory(self.directory.parent)
+        _require_directory(self.directory)
+        return _decode({name: self._read(digest) for name, digest in reference["files"].items()})
 
     async def publish(
         self, kind: str, payload: dict, *, inputs: dict[str, str] | None = None

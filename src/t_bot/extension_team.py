@@ -12,6 +12,7 @@ from t_bot.config import Settings
 from t_bot.development_progress import DevelopmentEvent, ProgressCallback, ProgressReporter
 from t_bot.development_supervisor import DevelopmentSupervisor
 from t_bot.errors import BotError
+from t_bot.extension_files import extension_directory
 from t_bot.ollama import Ollama
 from t_bot.qa_expectations import (
     audit_specification,
@@ -228,12 +229,13 @@ class ExtensionTeam:
     async def _load_round_inputs(state: RoundState, journal: RunJournal) -> None:
         state.specification = await journal.handoff("specification", state.specification)
         state.feedback = await journal.handoff("feedback", state.feedback)
-        if state.candidate:
-            state.candidate = await journal.handoff("candidate", state.candidate)
         recovery = state.developer_recovery
         if recovery.rejected:
+            state.candidate = {}
             rejected = await journal.handoff("developer-attempt", recovery.rejected)
             recovery.rejected = {key: rejected[key] for key in ("source", "manifest")}
+        elif state.candidate:
+            state.candidate = await journal.handoff("candidate", state.candidate)
 
     @staticmethod
     async def _load_qa_inputs(state: RoundState, journal: RunJournal) -> None:
@@ -260,6 +262,7 @@ class ExtensionTeam:
         model: str,
         developer_context: str,
         regression_tests: str = "",
+        initial_candidate: dict | None = None,
         developer_schema: dict,
         kind: str = "tool",
         validate: Callable[[dict], Awaitable[dict]],
@@ -285,7 +288,10 @@ class ExtensionTeam:
         reporter.emit(DevelopmentEvent("pipeline", "started", report["id"]))
 
         journal = RunJournal(
-            report, reporter, self.save, ArtifactStore(self.directory / report["id"])
+            report,
+            reporter,
+            self.save,
+            ArtifactStore(extension_directory(self.settings.extensions_dir, extension_id)),
         )
         record = journal.record
         role_runner = RoleRunner(self.roles, self.settings, model, journal)
@@ -316,6 +322,8 @@ class ExtensionTeam:
             return evidence["research"], evidence["pages"]
 
         async with self._pipeline_deadline(report, journal) as deadline:
+            if initial_candidate is not None:
+                await journal.publish("installed", initial_candidate, handoff="installed")
             original = await journal.publish(
                 "request",
                 {
@@ -323,7 +331,7 @@ class ExtensionTeam:
                     "extension_id": extension_id,
                     "kind": kind,
                     "developer_context": developer_context,
-                    "tests": regression_tests,
+                    **({"tests": regression_tests} if regression_tests else {}),
                     "schema": developer_schema,
                 },
                 handoff="request",
@@ -333,7 +341,7 @@ class ExtensionTeam:
                 ask_role,
                 kind=kind,
                 read_artifact=journal.handoff,
-                regression_tests=original["tests"],
+                regression_tests=original.get("tests", ""),
             )
             developer_context = original["developer_context"]
             developer_schema = original["schema"]
@@ -375,7 +383,7 @@ class ExtensionTeam:
                         ask_role,
                         kind=kind,
                         read_artifact=journal.handoff,
-                        regression_tests=original["tests"],
+                        regression_tests=original.get("tests", ""),
                     )
                     stages.set_developer_schema(developer_schema)
                     reviewer = ReviewCoordinator(

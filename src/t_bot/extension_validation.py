@@ -46,7 +46,6 @@ class ExtensionValidation:
                 # Match jsonschema.validate (used by both host and worker) rather than
                 # applying the newest metaschema to a contract written in another draft.
                 jsonschema.validators.validator_for(schema).check_schema(schema)
-            write_file(directory / "extension.py", source.encode())
             return await self.sandbox.execute(
                 directory,
                 manifest.model_dump(),
@@ -86,7 +85,6 @@ class ExtensionValidation:
             raise ManifestValidationError(str(exc)) from exc
         with tempfile.TemporaryDirectory(prefix="team-validate-") as temporary:
             root = await asyncio.to_thread(Path(temporary).resolve)
-            write_file(directory / "manifest.json", candidate.model_dump_json(indent=2).encode())
             workspace = root / "workspace"
             source = generated["source"]
             verify_explicit_execution_restrictions(request, source)
@@ -163,8 +161,13 @@ class ExtensionValidation:
                     "target": "qa",
                     "feedback": f"Некоректний Python tests.py: {exc.msg}, рядок {exc.lineno}",
                 }
-            write_file(directory / "extension.py", generated["source"].encode())
-            write_file(directory / "tests.py", tests.encode())
-            return await self.sandbox.execute(directory, candidate.model_dump(), "test", {})
+            return await self.sandbox.execute(
+                directory,
+                candidate.model_dump(),
+                "test",
+                {},
+                verified_source=generated["source"].encode(),
+                verified_tests=tests.encode(),
+            )
         except (BotError, ValueError, OSError) as exc:
             return {"passed": False, "target": "infrastructure", "feedback": str(exc)[-4000:]}

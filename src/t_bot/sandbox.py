@@ -506,13 +506,19 @@ class Sandbox:
 
     @staticmethod
     def _stage_worker_files(
-        isolated: Path, directory: Path | None, action: str, verified_source: bytes | None
+        isolated: Path,
+        directory: Path | None,
+        action: str,
+        verified_source: bytes | None,
+        verified_tests: bytes | None = None,
     ) -> None:
         if verified_source is not None:
             (isolated / "extension.py").write_bytes(verified_source)
         elif directory is not None:
             shutil.copyfile(directory / "extension.py", isolated / "extension.py")
-        if action == "test" and directory is not None:
+        if action == "test" and verified_tests is not None:
+            (isolated / "tests.py").write_bytes(verified_tests)
+        elif action == "test" and directory is not None:
             shutil.copyfile(directory / "tests.py", isolated / "tests.py")
 
     async def _validate_worker_image_paths(self, root: Path, result: dict, manifest: dict) -> None:
@@ -543,6 +549,7 @@ class Sandbox:
         payload: dict,
         *,
         verified_source: bytes | None = None,
+        verified_tests: bytes | None = None,
         validation_workspace: Path | None = None,
         offline: bool = False,
     ) -> dict:
@@ -555,7 +562,7 @@ class Sandbox:
             root = await self._prepare_execution_workspace(
                 isolated, action, manifest, validation_workspace
             )
-            self._stage_worker_files(isolated, directory, action, verified_source)
+            self._stage_worker_files(isolated, directory, action, verified_source, verified_tests)
             request = {
                 "action": action,
                 "manifest": manifest,

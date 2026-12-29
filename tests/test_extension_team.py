@@ -179,7 +179,8 @@ async def test_team_exhaustion_keeps_artifacts_without_activation(
     assert report["status"] == "failed" and report["candidate"] == artifact()
     assert report["tests"] == TESTS and not extensions.records()
     assert execute.await_count == 2
-    artifacts = extensions.team.directory / report["id"] / "artifacts"
+    assert not (extensions.team.directory / report["id"] / "artifacts").exists()
+    artifacts = settings.extensions_dir / "doubler"
     assert artifacts.is_dir()
     assert report["artifact_heads"]["execution"]["inputs"] == {
         name: report["artifact_heads"][name]["id"]
@@ -194,11 +195,12 @@ async def test_team_exhaustion_keeps_artifacts_without_activation(
         "qa_write",
         "qa_triage",
     ):
-        reference = report["artifact_heads"][f"role:{role}"]
-        assert (artifacts / f"{reference['kind']}--{reference['id']}" / "artifact.json").is_file()
-    assert len(list(artifacts.glob("developer-candidate--*/extension.py"))) == 2
-    assert len(list(artifacts.glob("qa-execution--*/data.json"))) == 2
-    assert all(path.read_text() == TESTS for path in artifacts.glob("qa-suite--*/tests.py"))
+        assert f"role:{role}" in report["artifact_heads"]
+    assert (artifacts / "extension.py").read_text() == SOURCE
+    assert (artifacts / "tests.py").read_text() == TESTS
+    assert json.loads((artifacts / "stage-qa-execution.json").read_text())["passed"] is False
+    files = [path.read_bytes() for path in artifacts.iterdir()]
+    assert len(files) == len(set(files))
     assert "approval" not in report["artifact_heads"]
     with pytest.raises(BotError):
         extensions.team.report(report["id"], 99)
@@ -479,7 +481,7 @@ async def test_report_recovery_tolerates_an_incomplete_candidate(components):
         ("disabled", 24, False),
     ],
 )
-async def test_fresh_implementation_after_executed_qa_failure(
+async def test_recovery_keeps_working_code_after_executed_qa_failure(
     components, settings, monkeypatch, case, calls, recovered
 ):
     _, extensions, _, _ = components
@@ -500,7 +502,7 @@ async def test_fresh_implementation_after_executed_qa_failure(
                 return {**artifact(), "source": SOURCE.replace("number * 2}", "number * 2 + 1}")}
             assert model == "fallback"
             assert qa_feedback in context
-            assert '"candidate": {}' in context
+            assert "number * 2 + 1" in context
             return artifact()
         if role == "QA" and "tests" in fields:
             assert len(developers) == 1, "Recovery must reuse the failing QA suite"
@@ -548,10 +550,9 @@ async def test_fresh_implementation_after_executed_qa_failure(
         assert heads["approval"]["inputs"]["candidate"] == heads["candidate"]["id"]
         assert heads["approval"]["inputs"]["execution"] == heads["execution"]["id"]
         assert heads["execution"]["inputs"]["candidate"] == heads["candidate"]["id"]
-        artifact_root = team.directory / report["id"] / "artifacts"
-        assert {
-            path.read_text() for path in artifact_root.glob("validated-candidate--*/extension.py")
-        } == {SOURCE, SOURCE.replace("number * 2}", "number * 2 + 1}")}
+        directory = team.settings.extensions_dir / "doubler"
+        assert (directory / "extension.py").read_text() == SOURCE
+        assert list(directory.glob("*extension.py")) == [directory / "extension.py"]
     else:
         with pytest.raises(TeamFailure) as failed:
             await team.run(**args)
@@ -791,13 +792,16 @@ async def test_recovery_reuses_qa_and_only_publishes_an_approved_version(
         fields = schema["properties"]
         if role == "Developer":
             developer_models.append(model)
-            assert SOURCE in context
+            if len(developer_models) == 1:
+                assert SOURCE in context
+            else:
+                assert SOURCE not in context
             proposal = artifact()
             proposal["manifest"].update(model="primary")
             if len(developer_models) == 1 or not recovery_passes:
                 proposal["source"] = SOURCE.replace("number * 2}", "number * 2 + 1}")
             else:
-                assert '"candidate": {}' in context
+                assert "number * 2 + 1" in context
             return proposal
         if role == "QA" and "tests" in fields:
             qa_writes += 1

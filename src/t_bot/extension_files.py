@@ -24,9 +24,19 @@ def write_file(path: Path, data: bytes | None) -> None:
         try:
             stream.write(data)
             stream.flush()
+            os.fsync(stream.fileno())
             os.replace(temporary, path)
         finally:
             temporary.unlink(missing_ok=True)
+
+
+def extension_directory(root: Path, name: str) -> Path:
+    if not re.fullmatch(r"[a-z][a-z0-9_]{0,47}", name):
+        raise BotError("Некоректний ID розширення.")
+    path = root / name
+    if root.is_symlink() or path.is_symlink():
+        raise BotError("Символічні посилання в сховищі розширень заборонені.")
+    return path
 
 
 class ExtensionFiles:
@@ -37,12 +47,7 @@ class ExtensionFiles:
             self.restore(row[0])
 
     def directory(self, name: str) -> Path:
-        if not re.fullmatch(r"[a-z][a-z0-9_]{0,47}", name):
-            raise BotError("Некоректний ID розширення.")
-        path = self.root / name
-        if self.root.is_symlink() or path.is_symlink():
-            raise BotError("Символічні посилання в сховищі розширень заборонені.")
-        return path
+        return extension_directory(self.root, name)
 
     @staticmethod
     def read(path: Path) -> bytes | None:

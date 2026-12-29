@@ -1,5 +1,7 @@
 import asyncio
 import copy
+import hashlib
+import json
 from collections.abc import Awaitable, Callable
 
 from t_bot.config import Settings
@@ -49,6 +51,30 @@ def _retry_feedback(
     if rejected_source and len(context) + len(feedback) + len(rejected_source) <= 120_000:
         feedback += rejected_source
     return feedback
+
+
+def _role_context(role: str, context: str, files: dict[str, str]) -> str:
+    """Доповнити вхід ролі актуальними файлами, яких ще немає в її завданні."""
+    if not files:
+        return context
+    try:
+        data, end = json.JSONDecoder().raw_decode(context)
+    except ValueError:
+        data, end = None, 0
+    missing = {}
+    for name, text in files.items():
+        if role == "Reviewer" and name == "tests.py":
+            continue
+        value = json.loads(text) if name.endswith(".json") else text
+        if text in context or json.dumps(value, ensure_ascii=False) in context:
+            continue
+        missing[name] = value
+    if not missing:
+        return context
+    if isinstance(data, dict):
+        data["working_copy"] = missing
+        return json.dumps(data, ensure_ascii=False) + context[end:]
+    return context + "".join(f"\nWORKING COPY {name}:\n{files[name]}" for name in missing)
 
 
 class RunJournal:
@@ -126,6 +152,15 @@ class RunJournal:
         heads = self._heads()
         return {name: heads[name]["id"] for name in names if name in heads}
 
+    async def working_copy(self) -> dict[str, str]:
+        if self._artifacts is None:
+            return {}
+        files = await self._artifacts.working_copy()
+        if "specification" in self._heads():
+            spec = await self.handoff("specification", {})
+            files["specification.json"] = json.dumps(spec, ensure_ascii=False)
+        return files
+
     async def publish(
         self,
         kind: str,
@@ -134,15 +169,31 @@ class RunJournal:
         handoff: str | None = None,
         inputs: tuple[str, ...] = (),
     ) -> dict:
-        """Persist first, then consume the completed immutable artifact.
-
-        The report is a compatible audit index, not an alternative producer.
-        """
+        """Опублікувати файли й передати перевірений результат наступному етапу."""
         if self._artifacts is None:
             return payload
+        # Лише хост переносить пропозиції в робочі файли після обробки відповіді.
+        if (
+            handoff
+            and handoff.startswith(("role:", "role-proposal:"))
+            and (
+                "manifest" in payload
+                or isinstance(payload.get("source"), str)
+                or isinstance(payload.get("tests"), str)
+            )
+        ):
+            encoded = json.dumps(payload, ensure_ascii=False, allow_nan=False).encode()
+            receipt = {"response_sha256": hashlib.sha256(encoded).hexdigest()}
+            await self._publish_files(kind, receipt, handoff, inputs)
+            return json.loads(encoded)
+        return await self._publish_files(kind, payload, handoff, inputs)
+
+    async def _publish_files(
+        self, kind: str, payload: dict, handoff: str | None, inputs: tuple[str, ...]
+    ) -> dict:
+        assert self._artifacts is not None
         reference = await self._artifacts.publish(kind, payload, inputs=self._dependencies(inputs))
         loaded = await self._artifacts.load(reference)
-        self._report.setdefault("artifacts", []).append(reference)
         if handoff is not None:
             self._heads()[handoff] = reference
         await self._save(self._report)
@@ -304,14 +355,20 @@ class RoleRunner:
                 handoff=f"role-input:{phase}",
                 inputs=_ROLE_INPUTS.get(phase, ("request", "specification")),
             )
+            working_copy = await self.journal.working_copy()
             try:
                 async with asyncio.timeout(self.settings.model_timeout_seconds):
                     result = await self.journal.reporter.wait(
                         self.roles.ask(
-                            inputs["role"], inputs["model"], inputs["context"], inputs["schema"]
+                            inputs["role"],
+                            inputs["model"],
+                            _role_context(role, inputs["context"], working_copy),
+                            inputs["schema"],
                         ),
                         event,
                     )
+                if await self.journal.working_copy() != working_copy:
+                    raise ArtifactError("Робоча копія змінилася під час виконання ролі.")
                 result = await self.journal.publish(
                     f"{phase}-proposal",
                     result,

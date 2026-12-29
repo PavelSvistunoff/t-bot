@@ -297,7 +297,7 @@ class DevelopmentRounds:
         self, state: RoundState, ordinary_rounds: int, journal: RunJournal
     ) -> bool:
         remaining_calls = self.settings.extension_team_max_calls - journal.role_calls
-        if not state.can_start_fresh(remaining_calls):
+        if not state.can_start_recovery(remaining_calls):
             return False
         await journal.record("Recovery", {"after_round": ordinary_rounds, "target": "developer"})
         journal.reporter.emit(
@@ -305,10 +305,10 @@ class DevelopmentRounds:
                 "recovery",
                 "rework",
                 journal.build_id,
-                detail="Нова реалізація врахує попередній результат QA.",
+                detail="Developer продовжить роботу з поточним кодом та результатом QA.",
             )
         )
-        state.start_fresh_candidate()
+        state.resume_candidate()
         state.feedback = await journal.publish(
             "recovery-feedback", state.feedback, handoff="feedback", inputs=("execution",)
         )

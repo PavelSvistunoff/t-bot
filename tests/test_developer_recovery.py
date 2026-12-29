@@ -256,10 +256,10 @@ def test_targeted_repair_is_not_specific_to_math():
     assert fixed["manifest"] == original["manifest"]
 
 
-def test_recovery_retains_history_across_fresh_candidate_but_not_new_specification():
+def test_recovery_retains_history_until_new_specification():
     state = RoundState({}, "developer", {"execution": {"tests_run": 2, "failures": ["error"]}})
     state.developer_recovery.remember(PROPOSAL, ERROR)
-    state.start_fresh_candidate()
+    state.resume_candidate()
     assert state.developer_recovery.history[0]["error"] == ERROR
     assert not state.developer_recovery.rejected
     state.apply_specification_revision({"objective": "New approved specification"})
