@@ -41,7 +41,8 @@ ROLE_INSTRUCTIONS = {
     "and require deliverable files in FILESYSTEM_ROOT, never TMPDIR.",
     "Analyst": "You are the analyst. Research implementation using primary documentation. "
     "Plan focused web searches, then verify results using supplied read_webpage texts. "
-    "Amend the task using verified page content. For each research conclusion return "
+    "Return research conclusions using verified page content, not a rewritten task. "
+    "For each conclusion return "
     "source_checks with conclusion and evidence_id chosen from source_passages. "
     "The host copies the exact URL and quote; do not rewrite the source text. "
     "Keep objective exactly as immutable_objective; "

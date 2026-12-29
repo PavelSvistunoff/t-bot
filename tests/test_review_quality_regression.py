@@ -328,3 +328,19 @@ async def test_review_selects_scoped_references_and_resolves_with_exact_source(s
     ask.side_effect = resolve
     approved, _ = await coordinator.review(context, CODE_REVIEW_SCHEMA, "reviewer", AsyncMock())
     assert approved["resolutions"][0]["code"] == item["code"]
+
+
+async def test_host_issued_review_evidence_routes_directly_to_repair(settings):
+    review = rejection()
+    # The actual model selects these IDs, not quotes or fabricated pointers.
+    review["justifications"][0]["code"] = "L4"
+    review["justifications"][0]["basis"] = "B3"
+    task, ask, _ = review_team(
+        settings,
+        [review],
+        supervision={"test_results": {"passed": True}, "qa_triage": APPROVE},
+    )
+    result, route = await task
+    assert route == "developer" and result["decision"] == "developer"
+    assert result["justifications"][0]["code"]["quote"].strip() == "pass"
+    assert ask.await_count == 1

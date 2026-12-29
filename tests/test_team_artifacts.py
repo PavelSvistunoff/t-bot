@@ -229,3 +229,50 @@ async def test_changes_during_role_call_invalidate_the_response(tmp_path, settin
         await RoleRunner(roles, settings, "fake", journal).ask("Developer", "{}", {}, "developer")
     assert roles.ask.await_count == 1
     assert (tmp_path / "extension.py").read_text() == "unexpected"
+
+
+async def test_draft_is_physical_before_research_and_final_replaces_it(tmp_path, settings):
+    from t_bot.extension_team import ExtensionTeam
+    from t_bot.team_stages import RoleStages
+
+    tmp_path = tmp_path / "draft-extension"
+    journal = RunJournal(
+        {"id": "build", "calls": 0, "events": []},
+        ProgressReporter(),
+        AsyncMock(),
+        ArtifactStore(tmp_path),
+    )
+    roles = AsyncMock()
+    draft = {"objective": "Task", "requirements": ["Initial"]}
+    revised = {"objective": "Task", "requirements": ["Refined"]}
+    roles.ask.side_effect = [
+        draft,
+        {"queries": ["documentation"]},
+        {
+            "objective": "Task",
+            "source_checks": [
+                {
+                    "conclusion": "Documented behavior",
+                    "url": "https://example.org/docs",
+                    "quote": "Documented behavior",
+                }
+            ],
+        },
+        revised,
+    ]
+    runner = RoleRunner(roles, settings, "fake", journal)
+    stages = RoleStages("Task", runner.ask, kind="agent", read_artifact=journal.handoff)
+
+    # Evidence fixture is text, not an external service or model call.
+    async def gather(queries):
+        assert "Initial" in (tmp_path / "specification.md").read_text()
+        return [], [{"url": "https://example.org/docs", "text": "Documented behavior"}]
+
+    team = ExtensionTeam(settings, AsyncMock())
+    assert await team._plan(stages, "", {}, gather, journal) == revised
+    assert "Refined" in (tmp_path / "specification.md").read_text()
+    assert {p.name for p in tmp_path.iterdir()} == {"specification.md"}
+    analysis_schema = roles.ask.await_args_list[2].args[3]
+    assert set(analysis_schema["properties"]) == {"objective", "source_checks"}
+    final_context = roles.ask.await_args_list[3].args[2]
+    assert "Documented behavior" in final_context and "Initial" in final_context

@@ -5,7 +5,7 @@ from collections.abc import Awaitable, Callable
 
 from t_bot.config import Settings
 from t_bot.developer_recovery import syntax_repair_context
-from t_bot.development_progress import DevelopmentEvent, ProgressReporter
+from t_bot.development_progress import PIPELINE_STAGES, DevelopmentEvent, ProgressReporter
 from t_bot.errors import BotError, QaRepairConflict
 from t_bot.team_agents import RoleAgents
 from t_bot.team_artifacts import ArtifactError, ArtifactRef, ArtifactStore
@@ -13,9 +13,9 @@ from t_bot.team_evidence import EvidenceError
 
 _ROLE_INPUTS = {
     "pm_draft": ("request",),
-    "analyst_plan": ("request", "role:pm_draft"),
-    "analyst_revision": ("request", "role:pm_draft", "role:analyst_plan", "research"),
-    "pm_final": ("request", "role:pm_draft", "role:analyst_revision"),
+    "analyst_plan": ("request", "draft"),
+    "analyst_revision": ("request", "draft", "role:analyst_plan", "research"),
+    "pm_final": ("request", "draft", "role:analyst_revision"),
     "pm_contract": ("request", "role:pm_final"),
     "pm_revision": ("request", "specification", "feedback"),
     "developer": ("request", "specification", "feedback", "developer-attempt"),
@@ -108,6 +108,14 @@ class RunJournal:
     def last_valid_candidate(self) -> dict | None:
         return self._report.get("last_valid_candidate")
 
+    async def enter_stage(self, number: int) -> None:
+        """The main sequence only moves forward; repairs remain inside their current stage."""
+        if number <= self._report.get("pipeline_stage", 0):
+            return
+        data = {"number": number, "name": PIPELINE_STAGES[number]}
+        await self.record("PipelineStage", data, report_fields={"pipeline_stage": number})
+        self.reporter.emit(DevelopmentEvent(f"stage_{number}", "started", self.build_id))
+
     async def advance_progress(self, level: int, stage: str) -> None:
         if level <= self._milestone:
             return
@@ -155,8 +163,9 @@ class RunJournal:
         if self._artifacts is None:
             return {}
         files = await self._artifacts.working_copy()
-        if "specification" in self._heads():
-            spec = await self.handoff("specification", {})
+        if "specification.md" in files:
+            name = "specification" if "specification" in self._heads() else "draft"
+            spec = await self.handoff(name, {})
             files.pop("specification.md", None)
             files["specification.json"] = json.dumps(spec, ensure_ascii=False)
         return files
@@ -202,7 +211,7 @@ class RunJournal:
             "specification",
             specification,
             handoff="specification",
-            inputs=("role:pm_final", "role:pm_revision", "role:pm_contract"),
+            inputs=("draft", "role:pm_final", "role:pm_revision", "role:pm_contract"),
         )
         self._report["final_spec"] = specification
         self._report.setdefault("spec_revisions", []).append(copy.deepcopy(specification))
@@ -284,6 +293,48 @@ class RoleRunner:
         alternatives = await self._discover_alternatives()
         return alternatives[0] if alternatives else self.default_model
 
+    async def _invoke_role(
+        self,
+        role: str,
+        selected: str,
+        context: str,
+        schema: dict,
+        event: DevelopmentEvent,
+        *,
+        include_working_copy: bool,
+    ) -> dict:
+        files = await self.journal.working_copy()
+        prompt = _role_context(role, context, files) if include_working_copy else context
+        async with asyncio.timeout(self.settings.model_timeout_seconds):
+            result = await self.journal.reporter.wait(
+                self.roles.ask(role, selected, prompt, schema), event
+            )
+        if await self.journal.working_copy() != files:
+            raise ArtifactError("Робоча копія змінилася під час виконання ролі.")
+        await self.journal.record(role, {"model": selected, "output": copy.deepcopy(result)})
+        return result
+
+    async def _accept_role_result(
+        self, result: dict, phase: str, check: Callable[[dict], Awaitable[None]] | None
+    ) -> dict:
+        if check is not None:
+            await check(result)
+        if phase == "analyst_revision":
+            await self.journal.record(
+                "AnalystEvidence",
+                {
+                    key: result[key]
+                    for key in ("source_checks", "unconfirmed_source_checks")
+                    if key in result
+                },
+            )
+        return await self.journal.publish(
+            f"{phase}-output",
+            result,
+            handoff=f"role:{phase}",
+            inputs=_ROLE_INPUTS.get(phase, ("request", "specification")),
+        )
+
     async def ask(
         self,
         role: str,
@@ -294,6 +345,7 @@ class RoleRunner:
         preferred_model: str | None = None,
         retry_context: Callable[[], str] | None = None,
         max_attempts: int | None = None,
+        include_working_copy: bool = True,
     ) -> dict:
         errors: list[str] = []
         rejected_source = ""
@@ -321,43 +373,16 @@ class RoleRunner:
             )
             self.journal.reporter.emit(event)
             retry_feedback = _retry_feedback(errors, context, retry_context, rejected_source)
-            working_copy = await self.journal.working_copy()
             try:
-                async with asyncio.timeout(self.settings.model_timeout_seconds):
-                    result = await self.journal.reporter.wait(
-                        self.roles.ask(
-                            role,
-                            selected,
-                            _role_context(role, context + retry_feedback, working_copy),
-                            schema,
-                        ),
-                        event,
-                    )
-                if await self.journal.working_copy() != working_copy:
-                    raise ArtifactError("Робоча копія змінилася під час виконання ролі.")
-                await self.journal.record(
-                    role, {"model": selected, "output": copy.deepcopy(result)}
+                result = await self._invoke_role(
+                    role,
+                    selected,
+                    context + retry_feedback,
+                    schema,
+                    event,
+                    include_working_copy=include_working_copy,
                 )
-                if check is not None:
-                    await check(result)
-                if phase == "analyst_revision":
-                    await self.journal.record(
-                        "AnalystEvidence",
-                        {
-                            "source_checks": result["source_checks"],
-                            **(
-                                {"unconfirmed_source_checks": result["unconfirmed_source_checks"]}
-                                if "unconfirmed_source_checks" in result
-                                else {}
-                            ),
-                        },
-                    )
-                result = await self.journal.publish(
-                    f"{phase}-output",
-                    result,
-                    handoff=f"role:{phase}",
-                    inputs=_ROLE_INPUTS.get(phase, ("request", "specification")),
-                )
+                result = await self._accept_role_result(result, phase, check)
                 self.journal.reporter.emit(
                     DevelopmentEvent(
                         phase, "completed", self.journal.build_id, detail=_decision_detail(result)

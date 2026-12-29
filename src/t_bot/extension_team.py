@@ -34,6 +34,7 @@ from t_bot.team_stages import SPEC_SCHEMA as SPEC_SCHEMA
 from t_bot.team_stages import (
     QaAssessment,
     RoleStages,
+    RoundPlan,
     RoundState,
 )
 from t_bot.tool_contract import validate_tool_contract
@@ -253,6 +254,56 @@ class ExtensionTeam:
         )
         return QaAssessment(**assessment)
 
+    async def _plan(
+        self,
+        stages: RoleStages,
+        developer_context: str,
+        developer_schema: dict,
+        gather_evidence: Callable[[list[str]], Awaitable[tuple[list[dict], list[dict]]]],
+        journal: RunJournal,
+    ) -> dict:
+        await journal.enter_stage(1)
+        draft = await stages.draft_specification(developer_context, developer_schema)
+        draft = await journal.publish(
+            "specification-draft", draft, handoff="draft", inputs=("role:pm_draft",)
+        )
+        await journal.enter_stage(2)
+        analysis = await stages.research_specification(
+            await journal.handoff("draft", draft), gather_evidence
+        )
+        await journal.enter_stage(3)
+        final = await stages.finalize_specification(
+            await journal.handoff("draft", draft),
+            await journal.handoff("role:analyst_revision", analysis),
+        )
+        return await journal.record_specification(final)
+
+    async def _write_code(
+        self,
+        state: RoundState,
+        plan: RoundPlan,
+        stages: RoleStages,
+        developer_context: str,
+        developer_schema: dict,
+        clean_code: str,
+        validate: Callable[[dict], Awaitable[dict]],
+        journal: RunJournal,
+        supervisor: DevelopmentSupervisor,
+    ) -> bool:
+        if state.target != "developer":
+            return True
+        await journal.enter_stage(4)
+        proposal = await stages.propose_candidate(
+            state,
+            developer_context,
+            developer_schema,
+            clean_code,
+            preferred_model=plan.preferred_model,
+        )
+        return await self.rounds.validate_developer_proposal(
+            state, proposal, validate, journal, supervisor=supervisor, round_number=plan.number
+        )
+
     async def run(
         self,
         *,
@@ -344,14 +395,12 @@ class ExtensionTeam:
                 regression_tests=original.get("tests", ""),
             )
             developer_context = original["developer_context"]
-            developer_schema = original["schema"]
             clean_code = await asyncio.to_thread(
                 _read_developer_rules, self.settings.extension_developer_rules_file
             )
-            final_spec = await stages.prepare_initial_specification(
-                developer_context, gather_evidence, developer_schema
+            final_spec = await self._plan(
+                stages, developer_context, developer_schema, gather_evidence, journal
             )
-            final_spec = await journal.record_specification(final_spec)
             specification_audit = audit_specification(request, final_spec)
             specification_audit = await journal.publish(
                 "specification-audit", specification_audit, inputs=("specification",)
@@ -394,24 +443,20 @@ class ExtensionTeam:
                     )
                     needs_approval = False
 
-                if state.target == "developer":
-                    proposal = await stages.propose_candidate(
-                        state,
-                        developer_context,
-                        developer_schema,
-                        clean_code,
-                        preferred_model=round_plan.preferred_model,
-                    )
-                    if not await self.rounds.validate_developer_proposal(
-                        state,
-                        proposal,
-                        validate,
-                        journal,
-                        supervisor=supervisor,
-                        round_number=round_plan.number,
-                    ):
-                        continue
+                if not await self._write_code(
+                    state,
+                    round_plan,
+                    stages,
+                    developer_context,
+                    developer_schema,
+                    clean_code,
+                    validate,
+                    journal,
+                    supervisor,
+                ):
+                    continue
 
+                await journal.enter_stage(5)
                 await self._load_qa_inputs(state, journal)
                 qa = await stages.assess_qa(
                     state,
@@ -420,6 +465,7 @@ class ExtensionTeam:
                     preferred_model=round_plan.qa_model,
                     failed_triage_model=round_plan.qa_triage_model,
                 )
+                await journal.enter_stage(6)
                 qa = await self._save_assessment(qa, journal)
                 approved = await self.rounds.complete_qa_round(
                     state, qa, round_plan.number, supervisor, reviewer, journal

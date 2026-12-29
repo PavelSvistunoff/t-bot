@@ -235,6 +235,7 @@ class DevelopmentRounds:
             inputs=("specification", "role:qa_write"),
         )
         state.tests = suite["tests"]
+        await journal.enter_stage(6)
         await journal.checkpoint(candidate=state.candidate, tests=state.tests)
         contract = image_contract(request, state.specification)
         journal.reporter.emit(DevelopmentEvent("qa_execute", "started", journal.build_id))

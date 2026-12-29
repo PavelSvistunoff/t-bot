@@ -80,7 +80,7 @@ async def test_analyst_selects_id_and_pm_receives_canonical_source():
             assert passages
             evidence_id = passages[0]["evidence_id"]
             answer = {
-                **SPEC,
+                "objective": SPEC["objective"],
                 "source_checks": [{"conclusion": "Use ast.parse", "evidence_id": evidence_id}],
             }
             # The actual model-facing schema rejects rewriting text or URLs.

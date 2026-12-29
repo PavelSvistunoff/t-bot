@@ -173,6 +173,7 @@ class ReviewCoordinator:
             SUPERVISOR_SCHEMA,
             "supervisor",
             check=check_advice,
+            include_working_copy=False,
         )
         await self._journal.record("SupervisorDecision", {"mode": "llm", "phase": phase, **advice})
         return advice
@@ -192,7 +193,22 @@ class ReviewCoordinator:
         schema = references.schema(schema)
         prompt = references.prompt(context)
 
+        direct_repair = False
+
         async def checked(review: dict) -> None:
+            nonlocal direct_repair
+            # The live Reviewer chooses exact host-issued code/basis IDs.
+            # A supported finding goes straight to a repair; passing tests
+            # alone are not a contradiction requiring another model.
+            indexed = review.get("justifications", [])
+            direct_repair = (
+                review["decision"] == "developer"
+                and bool(indexed)
+                and all(
+                    isinstance(item.get("code"), str) and isinstance(item.get("basis"), str)
+                    for item in indexed
+                )
+            )
             review.update(references.resolve(review))
             await self._verify_review(review, context, phase, check, objections)
 
@@ -203,7 +219,21 @@ class ReviewCoordinator:
             phase,
             check=checked,
             retry_context=objections.prompt,
+            include_working_copy=False,
         )
+        if phase == "reviewer" and direct_repair:
+            await self._journal.record(
+                "SupervisorDecision",
+                {
+                    "mode": "python",
+                    "action": "developer",
+                    "reason": "Reviewer надав перевірені адреси коду та вимог; виправлення "
+                    "повторно проходить QA.",
+                    "phase": phase,
+                },
+            )
+            return objections.with_feedback(review), "developer"
+
         allowed = {"pm", "reviewer", "stop"}
         if phase == "reviewer":
             allowed.add("developer")
@@ -249,5 +279,6 @@ class ReviewCoordinator:
                 check=checked,
                 preferred_model=await self._roles.reviewer_repair_model(),
                 retry_context=objections.prompt,
+                include_working_copy=False,
             )
         return review, None

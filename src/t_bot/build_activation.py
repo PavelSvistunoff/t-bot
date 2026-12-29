@@ -7,7 +7,7 @@ import hashlib
 from typing import TYPE_CHECKING, Protocol
 
 from t_bot.build_reports import BuildReports
-from t_bot.development_progress import DevelopmentEvent, ProgressReporter
+from t_bot.development_progress import PIPELINE_STAGES, DevelopmentEvent, ProgressReporter
 from t_bot.errors import BotError
 from t_bot.extension_team import TeamFailure
 from t_bot.manifest import Manifest
@@ -43,6 +43,10 @@ class BuildActivation:
         generated = build["candidate"]
         # Capture the existing report before publication, while failure is still harmless.
         report = self.history.report(build_id, user_id)
+        report["pipeline_stage"] = 7
+        report.setdefault("events", []).append(
+            {"stage": "PipelineStage", "data": {"number": 7, "name": PIPELINE_STAGES[7]}}
+        )
         reporter.emit(DevelopmentEvent("activation", "started", build_id))
         try:
             record = await reporter.wait(

@@ -79,7 +79,7 @@ def test_review_signals_identify_concrete_lines_without_rejecting_code():
 
 @pytest.mark.parametrize("evidence", ["missing", "invented", "uncovered", "valid"])
 async def test_qa_requires_executed_evidence_per_criterion(evidence):
-    async def ask(role, context, schema, phase):
+    async def ask(role, context, schema, phase, **kwargs):
         assert set(json.loads(context)["checklist"]) == {"R1", "A1"}
         checks = {"R1": {"test": "test_happy_add", "reason": "Checks the sum"}}
         if evidence != "missing":

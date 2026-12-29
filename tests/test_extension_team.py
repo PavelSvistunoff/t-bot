@@ -813,7 +813,8 @@ async def test_recovery_reuses_qa_and_only_publishes_an_approved_version(
             if len(developer_models) == 1 or not recovery_passes:
                 proposal["source"] = SOURCE.replace("number * 2}", "number * 2 + 1}")
             else:
-                assert "number * 2 + 1" in context
+                assert context.count("number * 2 + 1") == 1
+                assert "Expected 6, got 7" in context
             return proposal
         if role == "QA" and "tests" in fields:
             qa_writes += 1
@@ -845,6 +846,11 @@ async def test_recovery_reuses_qa_and_only_publishes_an_approved_version(
     active = extensions.get("doubler")
     assert (active != previous) == recovery_passes
     assert report["status"] == ("active" if recovery_passes else "failed")
+    stages = [
+        event["data"]["number"] for event in report["events"] if event["stage"] == "PipelineStage"
+    ]
+    assert stages == list(range(1, 8 if recovery_passes else 7))
+    assert report["pipeline_stage"] == stages[-1]
     assert await extensions.invoke(active, {"number": 5}, 1) == {"doubled": 10}
     if recovery_passes:
         assert (extensions.directory(active.manifest) / "tests.py").read_text() == TESTS

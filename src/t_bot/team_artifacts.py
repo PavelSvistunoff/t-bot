@@ -59,7 +59,7 @@ def _specification(spec: dict) -> bytes:
 
 
 def _working_files(kind: str, payload: dict) -> dict[str, bytes]:
-    if kind in {"specification", "approved-specification"}:
+    if kind in {"specification-draft", "specification", "approved-specification"}:
         return {"specification.md": _specification(payload)}
     if kind in {"installed", "developer-candidate", "validated-candidate"}:
         files = {"extension.py": payload["source"].encode()}

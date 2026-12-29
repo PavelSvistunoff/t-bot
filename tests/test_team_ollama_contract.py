@@ -88,7 +88,7 @@ async def test_role_pipeline_http_boundary(components, settings, monkeypatch, ca
             result = {"queries": ["Python official documentation"]}
         elif "source_checks" in props:
             result = {
-                **spec,
+                "objective": spec["objective"],
                 "source_checks": [
                     {
                         "evidence_id": props["source_checks"]["items"]["properties"]["evidence_id"][
@@ -220,8 +220,17 @@ async def test_role_pipeline_http_boundary(components, settings, monkeypatch, ca
             result = await team.run(**args)
             report = team.report(result["team_run_id"], 1)
             assert report["status"] == "approved"
+            assert report["pipeline_stage"] == 6
+            assert [
+                event["data"]["number"]
+                for event in report["events"]
+                if event["stage"] == "PipelineStage"
+            ] == [1, 2, 3, 4, 5, 6]
             validate.assert_awaited_once()
             execute.assert_awaited_once()
+            if case == "clean":
+                assert len(chats) == 8  # No unnecessary retries or Supervisor model.
+
             if case == "missing":
                 assert chats[0][0] == "fallback"
                 assert primary not in shows

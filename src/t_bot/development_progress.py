@@ -10,7 +10,17 @@ from typing import Literal, TypeVar
 logger = logging.getLogger(__name__)
 HEARTBEAT_SECONDS = 30
 T = TypeVar("T")
+PIPELINE_STAGES = {
+    1: "Створення специфікації",
+    2: "Дослідження",
+    3: "Уточнення специфікації",
+    4: "Написання коду",
+    5: "Написання тестів",
+    6: "Рев’ю та виправлення",
+    7: "Інтеграція",
+}
 PHASES = {
+    **{f"stage_{number}": f"{number}/7 · {name}" for number, name in PIPELINE_STAGES.items()},
     "supervisor": "Supervisor розбирає конфлікт між QA та Reviewer",
     "reviewer_rework": "Reviewer переглядає зауваження за доказами Supervisor",
     "preparation": "Підготовка запиту та залежностей",
@@ -18,7 +28,7 @@ PHASES = {
     "pm_draft": "PM складає технічне завдання",
     "analyst_plan": "Аналітик планує дослідження",
     "research": "Аналітик шукає документацію в інтернеті",
-    "analyst_revision": "Аналітик уточнює технічне завдання",
+    "analyst_revision": "Аналітик уточнює висновки з джерел",
     "pm_revision": "PM виправляє суперечності технічного завдання",
     "pm_final": "PM затверджує фінальне технічне завдання",
     "pm_contract": "PM формує публічний контракт інструмента",
@@ -30,7 +40,7 @@ PHASES = {
     "reviewer": "Code reviewer перевіряє код і тести",
     "rework": "Повернення на доопрацювання",
     "recovery": "Команда пробує нову реалізацію після невдалого QA",
-    "activation": "Активація перевіреного розширення",
+    "activation": "7/7 · Активація перевіреного розширення",
 }
 
 

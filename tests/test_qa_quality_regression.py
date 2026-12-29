@@ -172,7 +172,7 @@ async def test_qa_cannot_attribute_independent_probes_to_wrong_generated_test(li
     }
     spec = {"requirements": ["Constants: pi, e."], "acceptance_criteria": ["The example works"]}
 
-    async def ask(role, context, schema, phase):
+    async def ask(role, context, schema, phase, **kwargs):
         independent = json.loads(context)["independent_expression_checks"]
         assert independent["R1"]["test"] == "host.expression_checks.R1"
         answer = {

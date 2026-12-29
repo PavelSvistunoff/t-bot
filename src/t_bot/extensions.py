@@ -366,6 +366,34 @@ class Extensions:
             )
             raise TeamFailure(report) from exc
 
+    def _existing_work(
+        self, current: ExtensionRecord | None, directory: Path, update_mode: str
+    ) -> tuple[dict | None, str, str]:
+        if current is None:
+            return None, "", ""
+        candidate = {
+            "manifest": current.manifest.model_dump(),
+            "source": self.verified_source(current, directory).decode(),
+        }
+        instruction = "\nUpdate the shared working copy in place."
+        if update_mode == "extend":
+            tests = (self.files.read(directory / "tests.py") or b"").decode()
+            return (
+                candidate,
+                tests,
+                instruction
+                + (
+                    "\nPreserve the existing public behavior and add the requested changes. "
+                    "Include regression coverage in the specification and the new QA suite."
+                ),
+            )
+        if update_mode == "rewrite":
+            instruction += (
+                "\nRedesign the implementation under the same ID. Explicitly identify "
+                "behavior replaced by the request in the specification."
+            )
+        return candidate, "", instruction
+
     async def _create(
         self,
         request: str,
@@ -422,26 +450,9 @@ class Extensions:
         current = next(
             (r for r in self.records(active_only=False) if r.manifest.id == extension_id), None
         )
-        existing = ""
-        regression_tests = ""
-        initial_candidate = None
-        if current:
-            initial_candidate = {
-                "manifest": current.manifest.model_dump(),
-                "source": self.verified_source(current, directory).decode(),
-            }
-            existing = "\nUpdate the shared working copy in place."
-            if update_mode == "extend":
-                regression_tests = (self.files.read(directory / "tests.py") or b"").decode()
-                existing += (
-                    "\nPreserve the existing public behavior and add the requested changes. "
-                    "Include regression coverage in the specification and the new QA suite."
-                )
-            elif update_mode == "rewrite":
-                existing += (
-                    "\nRedesign the implementation under the same ID. Explicitly identify "
-                    "behavior replaced by the request in the specification."
-                )
+        initial_candidate, regression_tests, existing = self._existing_work(
+            current, directory, update_mode
+        )
 
         async def execute_tests(generated: dict, tests: str) -> dict:
             return await self.validation.execute_tests(generated, tests, directory=directory)
