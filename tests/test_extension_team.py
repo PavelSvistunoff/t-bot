@@ -798,6 +798,7 @@ async def test_recovery_reuses_qa_and_only_publishes_an_approved_version(
     previous = await extensions.install(Manifest.model_validate(artifact()["manifest"]), SOURCE, 1)
     developer_models = []
     qa_writes = 0
+    recovery_prompts = []
 
     async def ask(role, model, context, schema):
         nonlocal qa_writes
@@ -814,7 +815,7 @@ async def test_recovery_reuses_qa_and_only_publishes_an_approved_version(
                 proposal["source"] = SOURCE.replace("number * 2}", "number * 2 + 1}")
             else:
                 assert context.count("number * 2 + 1") == 1
-                assert "Expected 6, got 7" in context
+                recovery_prompts.append(context)
             return proposal
         if role == "QA" and "tests" in fields:
             qa_writes += 1
@@ -841,6 +842,9 @@ async def test_recovery_reuses_qa_and_only_publishes_an_approved_version(
     assert developer_models == ["primary", "fallback"] and qa_writes == 1
     outcomes = [event["data"] for event in report["events"] if event["stage"] == "QAExecution"]
     assert [outcome["passed"] for outcome in outcomes] == [False, recovery_passes]
+    if recovery_passes:
+        assert outcomes[0]["failures"]
+        assert json.dumps(outcomes[0]["failures"], ensure_ascii=False) in recovery_prompts[0]
     assert all(outcome["tests_run"] == 3 for outcome in outcomes)
     assert report["tests"] == TESTS
     active = extensions.get("doubler")

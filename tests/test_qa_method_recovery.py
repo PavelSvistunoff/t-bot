@@ -119,6 +119,7 @@ async def test_runner_repairs_one_method_and_worker_executes_both(settings, tmp_
         "smoke_result",
         "R1",
         "yield 1",
+        "def test_nested(self): pass",
     ],
 )
 async def test_unsafe_or_placeholder_method_is_never_assembled(line):
@@ -148,3 +149,19 @@ async def test_duplicate_names_cannot_hide_a_method_or_omit_failure_path():
     with pytest.raises(RoleOutputError):
         response(draft.schema, case)
     assert draft.source is None
+
+
+async def test_qa_accepts_one_matching_method_header_without_nesting():
+    from t_bot.qa_suite import QaSuiteDraft
+
+    draft = QaSuiteDraft()
+    body = ["def test_happy_output(self):", "    self.assertEqual(extension.invoke('a'), 'A')"]
+    await draft.check(
+        response(
+            draft.schema,
+            ("test_happy_output", body),
+            ("test_failure_empty", ["self.assertRaises(ValueError, extension.invoke, {})"]),
+        )
+    )
+    assert draft.source.count("def test_happy_output(self):") == 1
+    assert "        self.assertEqual(extension.invoke('a'), 'A')" in draft.source

@@ -5,7 +5,7 @@ from collections.abc import Awaitable, Callable
 
 from t_bot.config import Settings
 from t_bot.developer_recovery import syntax_repair_context
-from t_bot.development_progress import PIPELINE_STAGES, DevelopmentEvent, ProgressReporter
+from t_bot.development_progress import DevelopmentEvent, ProgressReporter, record_pipeline_stage
 from t_bot.errors import BotError, QaRepairConflict
 from t_bot.team_agents import RoleAgents
 from t_bot.team_artifacts import ArtifactError, ArtifactRef, ArtifactStore
@@ -110,10 +110,10 @@ class RunJournal:
 
     async def enter_stage(self, number: int) -> None:
         """The main sequence only moves forward; repairs remain inside their current stage."""
-        if number <= self._report.get("pipeline_stage", 0):
+        if not record_pipeline_stage(self._report, number):
             return
-        data = {"number": number, "name": PIPELINE_STAGES[number]}
-        await self.record("PipelineStage", data, report_fields={"pipeline_stage": number})
+        self._report["stage"] = "PipelineStage"
+        await self._save(self._report)
         self.reporter.emit(DevelopmentEvent(f"stage_{number}", "started", self.build_id))
 
     async def advance_progress(self, level: int, stage: str) -> None:

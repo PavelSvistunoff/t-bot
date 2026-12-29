@@ -4,7 +4,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-from t_bot.development_progress import DevelopmentEvent, ProgressReporter
+from t_bot.development_progress import DevelopmentEvent, ProgressReporter, record_pipeline_stage
 from t_bot.manifest import Manifest
 from t_bot.runtime import Invocation, current_invocation
 
@@ -173,3 +173,13 @@ async def test_cancelled_report_write_finishes_before_terminal_status(components
     with pytest.raises(asyncio.CancelledError):
         await task
     assert team.report(report["id"], 1)["status"] == "cancelled"
+
+
+def test_rework_stays_in_review_and_integration_cannot_skip_qa():
+    report = {"pipeline_stage": 5, "events": []}
+    with pytest.raises(ValueError, match="5 -> 7"):
+        record_pipeline_stage(report, 7)
+    assert report["events"] == []
+    for number in (6, 4, 5, 6, 7, 7):
+        record_pipeline_stage(report, number)
+    assert [event["data"]["number"] for event in report["events"]] == [6, 7]

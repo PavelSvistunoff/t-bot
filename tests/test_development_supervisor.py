@@ -149,7 +149,7 @@ def scripted_roles(*, mode, calls):
             developer_count = sum(name == "Developer" for name, _ in calls)
             source = SOURCE
             if mode == "code_bug" and developer_count > 1:
-                assert "supervisor_advice" in context
+                assert "supervisor_advice" not in context
                 assert "if number == 0" in context
             if mode == "code_bug" and developer_count == 1:
                 source = source.replace(
@@ -201,7 +201,7 @@ def scripted_roles(*, mode, calls):
             if mode == "code_bug" and final_reviews > 1:
                 return {"decision": "approve", "findings": []}
             return {
-                "decision": "qa" if mode == "failed_tests" else "developer",
+                "decision": "developer" if mode == "code_bug" else "pm",
                 "findings": ["Concrete finding disputed by QA"],
                 "justifications": [
                     {
@@ -259,6 +259,9 @@ async def test_supervisor_repairs_review_or_routes_real_code_bug(components, mon
         assert any(event.phase == "reviewer_rework" for event in events)
     else:
         assert sum(role == "Developer" for role, _ in calls) == 2
+        assert not any(role == "Supervisor" for role, _ in calls)
+        assert sum(role == "QA" and '"previous_tests"' in ctx for role, ctx in calls) == 1
+        assert len([e for e in report["events"] if e["stage"] == "QAExecution"]) == 2
         assert await extensions.invoke(extensions.get("supervised_double"), {"number": 0}, 1) == {
             "doubled": 0
         }
@@ -388,7 +391,7 @@ async def test_persistent_reviewer_conflict_is_bounded_without_rewriting_qa(
         if role == "Reviewer" and '"supervisor_feedback"' in context:
             return {
                 **result,
-                "decision": "developer",
+                "decision": "pm",
                 "findings": ["Unresolved disputed finding"],
                 "justifications": [
                     {

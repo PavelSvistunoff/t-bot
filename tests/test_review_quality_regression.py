@@ -167,7 +167,7 @@ async def test_supervisor_repair_cannot_discard_valid_review_objection(settings)
     }
     task, ask, _ = review_team(
         settings,
-        [rejection(), advice, APPROVE, resolution()],
+        [{**rejection(), "decision": "pm"}, advice, APPROVE, resolution()],
         supervision={"test_results": {"passed": True}, "qa_triage": APPROVE},
     )
     result, route = await task

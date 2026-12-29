@@ -465,7 +465,6 @@ class ExtensionTeam:
                     preferred_model=round_plan.qa_model,
                     failed_triage_model=round_plan.qa_triage_model,
                 )
-                await journal.enter_stage(6)
                 qa = await self._save_assessment(qa, journal)
                 approved = await self.rounds.complete_qa_round(
                     state, qa, round_plan.number, supervisor, reviewer, journal

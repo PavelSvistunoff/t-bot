@@ -404,3 +404,13 @@ def test_wrapped_example_does_not_equate_numeric_and_boolean_values():
         _parse_role_answer(
             "PM", json.dumps(spec), RoleStages("Calculate", AsyncMock())._final_spec_schema()
         )
+
+
+@pytest.mark.parametrize("field", ["input_schema", "output_schema"])
+def test_pm_generation_requires_explicit_field_maps(field):
+    schema = RoleStages("Calculate", AsyncMock())._final_spec_schema()
+    proposal = copy.deepcopy(SPEC)
+    proposal["tool_contract"][field] = {"type": "object"}
+    with pytest.raises(BotError, match="properties"):
+        _parse_role_answer("PM", json.dumps(proposal), schema)
+    assert _parse_role_answer("PM", json.dumps(SPEC), schema) == SPEC

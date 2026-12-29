@@ -12,7 +12,7 @@ from pathlib import Path
 
 from t_bot.blocking_io import run_sync_operation
 from t_bot.config import Settings
-from t_bot.development_progress import PIPELINE_STAGES
+from t_bot.development_progress import record_pipeline_stage
 from t_bot.errors import BotError
 
 logger = logging.getLogger(__name__)
@@ -154,13 +154,7 @@ class BuildReports:
                         digest = hashlib.sha256(source.encode()).hexdigest()
                         if (active_extensions or {}).get((key, report["id"])) == digest:
                             if report.get("pipeline_stage") == 6:
-                                report["pipeline_stage"] = 7
-                                report.setdefault("events", []).append(
-                                    {
-                                        "stage": "PipelineStage",
-                                        "data": {"number": 7, "name": PIPELINE_STAGES[7]},
-                                    }
-                                )
+                                record_pipeline_stage(report, 7)
                             report.update(status="active", stage="completed")
                             await self.save(report)
                             continue

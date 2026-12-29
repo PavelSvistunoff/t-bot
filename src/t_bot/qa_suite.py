@@ -53,7 +53,11 @@ class ExtensionTests(unittest.TestCase):
 
 def _render_method(name: str, body: list[str]) -> str:
     lines = textwrap.dedent("\n".join(body).replace("\r\n", "\n").replace("\r", "\n"))
-    return f"    def {name}(self):\n" + textwrap.indent(lines, "        ") + "\n"
+    signature = f"def {name}(self):"
+    first, _, rest = lines.partition("\n")
+    if first == signature and all(line.startswith(" ") for line in rest.splitlines() if line):
+        return textwrap.indent(lines, "    ") + "\n"
+    return f"    {signature}\n" + textwrap.indent(lines, "        ") + "\n"
 
 
 def _inspect_method(header: str, name: str, source: str) -> dict | None:

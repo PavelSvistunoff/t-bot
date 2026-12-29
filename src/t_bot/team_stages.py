@@ -308,6 +308,17 @@ class RoleStages:
 
     def _model_contract_schema(self) -> dict:
         schema = copy.deepcopy(TOOL_CONTRACT_SCHEMA)
+        # Ollama can stop at {"type":"object"} unless the field map is explicit.
+        for name in ("input_schema", "output_schema"):
+            shape = schema["properties"][name]
+            shape["properties"].update(
+                {
+                    "properties": {"type": "object", "additionalProperties": {"type": "object"}},
+                    "required": {"type": "array", "items": {"type": "string"}},
+                    "additionalProperties": {"type": ["boolean", "object"]},
+                }
+            )
+            shape["required"].append("properties")
         for name, value in fixed_tool_fields(self._developer_schema).items():
             schema["properties"][name] = {"const": value}
             schema["required"].remove(name)
@@ -449,6 +460,8 @@ class RoleStages:
         combined = {
             **context,
             "tool_contract_instruction": "Finalize tool_contract with exact object JSON schemas, "
+            "declare each named field in properties with its type, list mandatory keys "
+            "in required. Use empty properties only for no fields or a dynamic schema. "
             "example is the direct input payload, example_result is the returned object, "
             "null only when nondeterministic. Never wrap the example in input/output. "
             "Caller-owned schema fields may be omitted: the host inserts them exactly.",
@@ -568,7 +581,9 @@ class RoleStages:
                     "instruction": "Provide field declarations only, not full object schemas. "
                     "Each field has name, type, required; optional schema holds JSON Schema "
                     "constraints such as items or nested properties. "
-                    "Specify exclusive output_cases only for distinct outcomes. "
+                    "output_cases contains only lists of declared output field names, "
+                    "never descriptions or examples. Omit it for one return shape or raised "
+                    'exceptions. Use e.g. [["result"], ["error"]] only for exclusive objects. '
                     "Example and example_result are direct JSON objects, not wrappers. "
                     "Do not omit or invent requirements.",
                 }

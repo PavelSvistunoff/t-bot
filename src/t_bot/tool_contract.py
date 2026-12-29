@@ -290,7 +290,7 @@ COMPACT_CONTRACT_SCHEMA = {
                 "type": "array",
                 "minItems": 1,
                 "uniqueItems": True,
-                "items": {"type": "string"},
+                "items": {"type": "string", "minLength": 1, "maxLength": 100},
             },
         },
         **{

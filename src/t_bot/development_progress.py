@@ -19,6 +19,22 @@ PIPELINE_STAGES = {
     6: "Рев’ю та виправлення",
     7: "Інтеграція",
 }
+
+
+def record_pipeline_stage(report: dict, number: int) -> bool:
+    """Record each forward transition once, including integration after restart."""
+    previous = report.get("pipeline_stage", 0)
+    if number <= previous:
+        return False
+    if number != previous + 1 or number not in PIPELINE_STAGES:
+        raise ValueError(f"Invalid pipeline transition: {previous} -> {number}")
+    report["pipeline_stage"] = number
+    report.setdefault("events", []).append(
+        {"stage": "PipelineStage", "data": {"number": number, "name": PIPELINE_STAGES[number]}}
+    )
+    return True
+
+
 PHASES = {
     **{f"stage_{number}": f"{number}/7 · {name}" for number, name in PIPELINE_STAGES.items()},
     "supervisor": "Supervisor розбирає конфлікт між QA та Reviewer",

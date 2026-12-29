@@ -362,8 +362,9 @@ async def test_real_extension_team_creates_tested_tool(components, settings):
     _, extensions, _, _ = components
     settings.extension_team_timeout_seconds = 600
     result = await extensions.create(
-        "Create a tool doubling integer number, returning doubled. "
-        "Reject bool and strings with ValueError; cover zero and negatives. No dependencies.",
+        'Create an integer doubling tool with exact input {"number": 4} and output '
+        '{"doubled": 8}. Reject bool and strings with ValueError. '
+        "Cover zero and negatives. No dependencies.",
         "tool",
         "live_team_doubler",
         "root",

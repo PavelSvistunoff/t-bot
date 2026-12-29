@@ -193,22 +193,7 @@ class ReviewCoordinator:
         schema = references.schema(schema)
         prompt = references.prompt(context)
 
-        direct_repair = False
-
         async def checked(review: dict) -> None:
-            nonlocal direct_repair
-            # The live Reviewer chooses exact host-issued code/basis IDs.
-            # A supported finding goes straight to a repair; passing tests
-            # alone are not a contradiction requiring another model.
-            indexed = review.get("justifications", [])
-            direct_repair = (
-                review["decision"] == "developer"
-                and bool(indexed)
-                and all(
-                    isinstance(item.get("code"), str) and isinstance(item.get("basis"), str)
-                    for item in indexed
-                )
-            )
             review.update(references.resolve(review))
             await self._verify_review(review, context, phase, check, objections)
 
@@ -221,19 +206,6 @@ class ReviewCoordinator:
             retry_context=objections.prompt,
             include_working_copy=False,
         )
-        if phase == "reviewer" and direct_repair:
-            await self._journal.record(
-                "SupervisorDecision",
-                {
-                    "mode": "python",
-                    "action": "developer",
-                    "reason": "Reviewer надав перевірені адреси коду та вимог; виправлення "
-                    "повторно проходить QA.",
-                    "phase": phase,
-                },
-            )
-            return objections.with_feedback(review), "developer"
-
         allowed = {"pm", "reviewer", "stop"}
         if phase == "reviewer":
             allowed.add("developer")
@@ -241,6 +213,19 @@ class ReviewCoordinator:
         last_advice = None
         # Each review can be arbitrated at most twice, within the shared call/time budgets.
         for repair_attempt in range(2):
+            if phase == "reviewer" and review["decision"] == "developer":
+                await self._journal.record(
+                    "SupervisorDecision",
+                    {
+                        "mode": "python",
+                        "action": "developer",
+                        "reason": "Reviewer надав перевірені адреси коду та вимог; виправлення "
+                        "повторно проходить QA.",
+                        "phase": phase,
+                    },
+                )
+                return objections.with_feedback(review), "developer"
+
             if not self._supervisor.needs_arbitration(review, assessment):
                 return (
                     objections.with_feedback(

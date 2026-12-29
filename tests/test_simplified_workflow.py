@@ -128,6 +128,23 @@ async def test_only_qa_owns_tests_and_reviewer_sees_developer_code(
     assert not any(event["stage"] in {"TestReview", "QAExpectations"} for event in report["events"])
     stages = [event["stage"] for event in report["events"]]
     assert stages.index("QAExecution") < stages.index("Reviewer")
+    if mode == "happy":
+        assert report["calls"] == 8
+        assert [
+            event["data"]["number"]
+            for event in report["events"]
+            if event["stage"] == "PipelineStage"
+        ] == list(range(1, 8))
+        directory = settings.extensions_dir / "simple_double"
+        assert {file.name for file in directory.iterdir()} == {
+            "specification.md",
+            "extension.py",
+            "manifest.json",
+            "tests.py",
+        }
+        assert (directory / "extension.py").read_text() == SOURCE
+        assert (directory / "tests.py").read_text() == report["tests"]
+        assert json.loads((directory / "manifest.json").read_text()) == result["manifest"]
     if mode == "qa_repairs_own_expectation":
         executions = [
             event["data"]["passed"] for event in report["events"] if event["stage"] == "QAExecution"
