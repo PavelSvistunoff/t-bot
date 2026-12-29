@@ -32,7 +32,6 @@ def build_agent(model: str, api_base: str) -> LlmAgent:
 _FIXED_MANIFEST_FIELDS = (
     "id",
     "kind",
-    "version",
     "parent",
     "model",
     "entrypoint",

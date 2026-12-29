@@ -19,7 +19,6 @@ async def test_plot_consumes_word_count_result_without_reopening_file(
     producer = Manifest(
         id="word_count",
         kind="tool",
-        version=1,
         description="Count",
         example_usage="Count file",
         input_schema={
@@ -54,7 +53,6 @@ def invoke(payload: dict) -> dict:
     consumer = Manifest(
         id="plotter",
         kind="tool",
-        version=1,
         description="Plot",
         example_usage="Plot counts",
         # Deliberately wrong generator contract: host must replace it with producer result input.

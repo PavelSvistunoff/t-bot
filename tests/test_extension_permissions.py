@@ -16,7 +16,6 @@ async def test_legacy_permissions_metadata_is_preserved(
     manifest = Manifest(
         id="weather",
         kind="tool",
-        version=1,
         description="Weather",
         example_usage="Weather",
         permissions=generated,

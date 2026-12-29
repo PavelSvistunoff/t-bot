@@ -48,7 +48,6 @@ async def test_original_user_restrictions_survive_model_paraphrase(components, m
             "manifest": Manifest(
                 id="calculator",
                 kind="tool",
-                version=1,
                 description="Math",
                 example_usage="Math",
                 permissions=["workspace", "network"],
@@ -76,8 +75,8 @@ async def test_original_user_restrictions_survive_model_paraphrase(components, m
 
     from t_bot.extensions import ExtensionRecord
 
-    async def install(manifest, source, user_id, *, tests):
-        return ExtensionRecord(manifest=manifest, digest="digest")
+    async def install(manifest, source, user_id, *, tests, build_id):
+        return ExtensionRecord(manifest=manifest, digest="digest", build_id=build_id)
 
     monkeypatch.setattr(extensions.team, "run", run_team)
     monkeypatch.setattr(extensions, "install", install)
@@ -101,7 +100,6 @@ def test_generation_contract_fixes_policy_even_without_fixed_resource_list():
     base = Manifest(
         id="test_tool",
         kind="tool",
-        version=1,
         description="Math",
         example_usage="Math",
         permission_policy="enforced",
@@ -118,7 +116,6 @@ def test_new_tool_omitting_permission_list_gets_no_access():
     base = Manifest(
         id="math_tool",
         kind="tool",
-        version=1,
         description="Math",
         example_usage="Math",
         permission_policy="enforced",
@@ -201,7 +198,6 @@ def invoke(payload: dict) -> dict:
         manifest = Manifest(
             id="probe_tool",
             kind="tool",
-            version=1,
             description="Probe",
             example_usage="Probe",
             permission_policy="enforced",
@@ -220,7 +216,6 @@ def test_single_deny_does_not_force_other_permission():
     base = Manifest(
         id="math_tool",
         kind="tool",
-        version=1,
         description="Math",
         example_usage="Math",
         permission_policy="enforced",

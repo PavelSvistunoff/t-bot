@@ -36,7 +36,6 @@ def artifact():
         "manifest": Manifest(
             id="symbolic_calc",
             kind="tool",
-            version=1,
             description="Calculator",
             example_usage="Calculate sqrt(16)",
             dependencies=["sympy==1.14.0"],

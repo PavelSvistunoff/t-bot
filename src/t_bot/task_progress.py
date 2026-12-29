@@ -6,6 +6,7 @@ from datetime import datetime
 from google.adk.events import Event
 
 from t_bot.errors import BotError
+from t_bot.tool_names import BUILD_TOOLS
 
 
 def _outcome_error(data: dict) -> object | None:
@@ -68,7 +69,7 @@ class TaskProgress:
                 continue
             data = response.response or {}
             name = response.name or "інструмент"
-            if name == "create_extension" and data.get("team_run_id"):
+            if name in BUILD_TOOLS and data.get("team_run_id"):
                 self.team_result = data
             error = _outcome_error(data)
             if error:
@@ -86,12 +87,11 @@ class TaskProgress:
                 self.outcomes.append(f"{name}: помилка — {detail[:600]}")
                 continue
             self.failures.pop(name, None)
-            if name == "create_extension" and data.get("status") == "active":
+            if name in BUILD_TOOLS and data.get("status") == "active":
                 self.failures.pop("install_dependencies", None)
                 manifest = data.get("manifest", {})
-                self.outcomes.append(
-                    f"Створено {manifest.get('id')} v{manifest.get('version')}; перевірка пройдена."
-                )
+                action = "Оновлено" if data.get("updated") else "Створено"
+                self.outcomes.append(f"{action} {manifest.get('id')}; перевірка пройдена.")
             elif name == "install_dependencies" and data.get("status") == "installed":
                 self.outcomes.append(
                     "Встановлено бібліотеки: " + ", ".join(data.get("dependencies", []))
@@ -117,8 +117,9 @@ class TaskProgress:
                 + command
             )
         manifest = result["manifest"]
+        action = "Оновлено" if result.get("updated") else "Створено"
         return (
-            f"Створено {manifest['id']} v{manifest['version']}. "
+            f"{action} {manifest['id']}. "
             f"QA: {result.get('qa', {}).get('tests_run', 0)} тестів пройдено; "
             "Code reviewer схвалив реалізацію.\n"
             + str(result.get("usage", ""))

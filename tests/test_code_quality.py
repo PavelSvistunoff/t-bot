@@ -15,7 +15,6 @@ def calculator():
     return Manifest(
         id="calculator",
         kind="tool",
-        version=1,
         description="Calculator",
         example_usage="1 + 2",
         input_schema={

@@ -259,6 +259,7 @@ class ExtensionTeam:
         user_id: int,
         model: str,
         developer_context: str,
+        regression_tests: str = "",
         developer_schema: dict,
         kind: str = "tool",
         validate: Callable[[dict], Awaitable[dict]],
@@ -322,12 +323,17 @@ class ExtensionTeam:
                     "extension_id": extension_id,
                     "kind": kind,
                     "developer_context": developer_context,
+                    "tests": regression_tests,
                     "schema": developer_schema,
                 },
                 handoff="request",
             )
             stages = RoleStages(
-                original["request"], ask_role, kind=kind, read_artifact=journal.handoff
+                original["request"],
+                ask_role,
+                kind=kind,
+                read_artifact=journal.handoff,
+                regression_tests=original["tests"],
             )
             developer_context = original["developer_context"]
             developer_schema = original["schema"]
@@ -365,7 +371,11 @@ class ExtensionTeam:
                     request = approved_spec["objective"]
                     # Keep the original user's intent alongside the approved, editable spec.
                     stages = RoleStages(
-                        report["request"], ask_role, kind=kind, read_artifact=journal.handoff
+                        report["request"],
+                        ask_role,
+                        kind=kind,
+                        read_artifact=journal.handoff,
+                        regression_tests=original["tests"],
                     )
                     stages.set_developer_schema(developer_schema)
                     reviewer = ReviewCoordinator(

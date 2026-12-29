@@ -38,7 +38,6 @@ def artifact():
         "manifest": Manifest(
             id="doubler",
             kind="tool",
-            version=1,
             description="Double",
             example_usage="Double 3",
             input_schema={
@@ -317,7 +316,7 @@ async def test_restart_recovers_activation_commit_before_final_checkpoint(compon
     }
     await extensions.team.save(report)
     digest = hashlib.sha256(candidate["source"].encode()).hexdigest()
-    await extensions.team.recover({("doubler", 1): digest})
+    await extensions.team.recover({("doubler", report["id"]): digest})
     assert extensions.team.report(report["id"], 1)["status"] == "active"
 
 
@@ -451,7 +450,7 @@ async def test_root_returns_team_result_without_second_model_call(components, mo
 
     monkeypatch.setattr(runtime.admin, "create_extension", create_extension)
     result = await runtime.run(1, 5, 7, "Create doubler")
-    assert "Створено doubler v1" in result and "QA: 3" in result
+    assert "Створено doubler" in result and "QA: 3" in result
     assert model.calls == 1
 
 
@@ -759,6 +758,9 @@ async def test_recovery_reuses_qa_and_only_publishes_an_approved_version(
         async def simulate_sandbox(
             directory, manifest, action, payload, *, verified_source=None, **kwargs
         ):
+            assert directory == settings.extensions_dir / "doubler"
+            if action == "test":
+                assert extensions.verified_source(previous, directory) == SOURCE.encode()
             source = (
                 verified_source.decode()
                 if verified_source is not None
@@ -789,8 +791,9 @@ async def test_recovery_reuses_qa_and_only_publishes_an_approved_version(
         fields = schema["properties"]
         if role == "Developer":
             developer_models.append(model)
+            assert SOURCE in context
             proposal = artifact()
-            proposal["manifest"].update(version=2, model="primary")
+            proposal["manifest"].update(model="primary")
             if len(developer_models) == 1 or not recovery_passes:
                 proposal["source"] = SOURCE.replace("number * 2}", "number * 2 + 1}")
             else:
@@ -824,7 +827,7 @@ async def test_recovery_reuses_qa_and_only_publishes_an_approved_version(
     assert all(outcome["tests_run"] == 3 for outcome in outcomes)
     assert report["tests"] == TESTS
     active = extensions.get("doubler")
-    assert active.manifest.version == (2 if recovery_passes else previous.manifest.version)
+    assert (active != previous) == recovery_passes
     assert report["status"] == ("active" if recovery_passes else "failed")
     assert await extensions.invoke(active, {"number": 5}, 1) == {"doubled": 10}
     if recovery_passes:

@@ -11,6 +11,7 @@ from t_bot.arithmetic_checks import check_addition_precision
 from t_bot.candidate_validation import verify_explicit_execution_restrictions, verify_smoke_result
 from t_bot.errors import BotError, ManifestValidationError
 from t_bot.expression_checks import check_expression_conformance
+from t_bot.extension_files import write_file
 from t_bot.extension_generation import GenerationContract
 from t_bot.image_quality import IMAGE_SUFFIXES, image_contract, random_image_request
 from t_bot.manifest import Manifest
@@ -45,7 +46,7 @@ class ExtensionValidation:
                 # Match jsonschema.validate (used by both host and worker) rather than
                 # applying the newest metaschema to a contract written in another draft.
                 jsonschema.validators.validator_for(schema).check_schema(schema)
-            (directory / "extension.py").write_text(source)
+            write_file(directory / "extension.py", source.encode())
             return await self.sandbox.execute(
                 directory,
                 manifest.model_dump(),
@@ -69,7 +70,12 @@ class ExtensionValidation:
         return oracle
 
     async def validate_candidate(
-        self, request: str, contract: GenerationContract, generated: dict
+        self,
+        request: str,
+        contract: GenerationContract,
+        generated: dict,
+        *,
+        directory: Path,
     ) -> dict:
         # Keep the persisted proposal consistent with the caller-owned values we actually test.
         if contract.overrides:
@@ -79,8 +85,9 @@ class ExtensionValidation:
         except (BotError, ValueError) as exc:
             raise ManifestValidationError(str(exc)) from exc
         with tempfile.TemporaryDirectory(prefix="team-validate-") as temporary:
-            directory = await asyncio.to_thread(Path(temporary).resolve)
-            workspace = directory / "workspace"
+            root = await asyncio.to_thread(Path(temporary).resolve)
+            write_file(directory / "manifest.json", candidate.model_dump_json(indent=2).encode())
+            workspace = root / "workspace"
             source = generated["source"]
             verify_explicit_execution_restrictions(request, source)
             result = await self.validate_source(
@@ -131,14 +138,14 @@ class ExtensionValidation:
             raise BotError("Генератор має повертати шлях до зображення у FILESYSTEM_ROOT.")
         with tempfile.TemporaryDirectory(prefix="team-images-") as temporary:
             directory = Path(temporary)
-            (directory / "extension.py").write_text(source)
+            write_file(directory / "extension.py", source.encode())
             checks = await self.sandbox.execute(directory, manifest, "image_probe", {})
         if not checks["passed"]:
             raise BotError(checks["feedback"])
         image_checks["image_checks"] = checks
         return image_checks
 
-    async def execute_tests(self, generated: dict, tests: str) -> dict:
+    async def execute_tests(self, generated: dict, tests: str, *, directory: Path) -> dict:
         """Execute the suite against a separate copy in the QA sandbox."""
         candidate = Manifest.model_validate(generated["manifest"])
         try:
@@ -156,10 +163,8 @@ class ExtensionValidation:
                     "target": "qa",
                     "feedback": f"Некоректний Python tests.py: {exc.msg}, рядок {exc.lineno}",
                 }
-            with tempfile.TemporaryDirectory(prefix="team-qa-") as temporary:
-                directory = Path(temporary)
-                (directory / "extension.py").write_text(generated["source"])
-                (directory / "tests.py").write_text(tests)
-                return await self.sandbox.execute(directory, candidate.model_dump(), "test", {})
+            write_file(directory / "extension.py", generated["source"].encode())
+            write_file(directory / "tests.py", tests.encode())
+            return await self.sandbox.execute(directory, candidate.model_dump(), "test", {})
         except (BotError, ValueError, OSError) as exc:
             return {"passed": False, "target": "infrastructure", "feedback": str(exc)[-4000:]}

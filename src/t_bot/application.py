@@ -46,7 +46,7 @@ async def run_worker(settings: Settings) -> int:
             runtime.admin.approvals = adapter.approvals
             runtime.file_sender = adapter.send_file
             await extensions.team.recover(
-                {(r.manifest.id, r.manifest.version): r.digest for r in extensions.records()}
+                {(r.manifest.id, r.build_id): r.digest for r in extensions.records() if r.build_id}
             )
             jobs.start()
             await adapter.start()

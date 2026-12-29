@@ -72,7 +72,6 @@ def manifest():
     return Manifest(
         id="precise_calculator",
         kind="tool",
-        version=1,
         description="Calculate expressions",
         example_usage="Calculate 2 + 2",
         **{
@@ -172,10 +171,10 @@ async def test_worker_leaves_wrong_expected_value_ambiguous(tmp_path, monkeypatc
     assert "target" not in result
 
 
-async def test_qa_infrastructure_is_not_assigned_to_qa(components, monkeypatch):
+async def test_qa_infrastructure_is_not_assigned_to_qa(components, monkeypatch, tmp_path):
     _, extensions, sandbox, _ = components
     monkeypatch.setattr(sandbox, "execute", AsyncMock(side_effect=BotError("Sandbox unavailable")))
-    result = await extensions.validation.execute_tests(proposal(), TESTS)
+    result = await extensions.validation.execute_tests(proposal(), TESTS, directory=tmp_path)
     assert result["target"] == "infrastructure" and not result["passed"]
 
 

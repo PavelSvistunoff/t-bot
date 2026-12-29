@@ -36,7 +36,6 @@ def candidate(source=SOURCE):
         "manifest": Manifest(
             id="supervised_double",
             kind="tool",
-            version=1,
             description="Double integers",
             example_usage="Double 3",
             example={"number": 3},

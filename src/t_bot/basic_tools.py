@@ -137,7 +137,7 @@ class BasicTools:
             "create_extension_arguments": {"dependencies": packages},
             "usage": "Передайте цей повний список у параметр dependencies "
             "інструмента create_extension. "
-            "Для наявного розширення створіть нову версію; поточний маніфест не змінено.",
+            "Для наявного розширення оновіть код; поточний маніфест не змінено.",
         }
 
     async def send_file(self, path: str) -> dict:

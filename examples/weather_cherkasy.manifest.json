@@ -1,7 +1,6 @@
 {
   "id": "weather_cherkasy",
   "kind": "tool",
-  "version": 1,
   "description": "Поточна погода в Черкасах з Open-Meteo: температура, швидкість вітру та WMO-код.",
   "entrypoint": "invoke",
   "model": "gemma4:12b",

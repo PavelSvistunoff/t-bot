@@ -17,7 +17,6 @@ async def test_generation_schema_and_validation_share_caller_owned_fields(
     producer = Manifest(
         id="letter_counts",
         kind="tool",
-        version=1,
         description="Count letters",
         example_usage="Count letters in text",
         output_schema={"type": "object", "properties": {"char_frequency": chart_input}},
@@ -50,7 +49,6 @@ async def test_generation_schema_and_validation_share_caller_owned_fields(
             "manifest": Manifest(
                 id="consumer",
                 kind="tool",
-                version=1,
                 model=model,
                 description="Use letter counts",
                 example_usage="Show letter counts",
@@ -81,8 +79,8 @@ async def test_generation_schema_and_validation_share_caller_owned_fields(
             "review": {"decision": "approve"},
         }
 
-    async def install(manifest, source, user_id, *, tests):
-        return ExtensionRecord(manifest=manifest, digest="digest")
+    async def install(manifest, source, user_id, *, tests, build_id):
+        return ExtensionRecord(manifest=manifest, digest="digest", build_id=build_id)
 
     monkeypatch.setattr(extensions.team, "run", run_team)
     monkeypatch.setattr(extensions, "install", install)
@@ -155,7 +153,6 @@ def test_generated_factories_reuse_host_adk_without_dropping_explicit_pins(kind,
     base = Manifest(
         id="writer",
         kind=kind,
-        version=1,
         description="Writer",
         example_usage="Proofread",
         dependencies=pins if fixed else [],

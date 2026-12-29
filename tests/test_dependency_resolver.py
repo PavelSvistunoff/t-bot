@@ -93,7 +93,6 @@ async def test_standard_library_modules_never_reach_pip(components, monkeypatch,
     manifest = Manifest(
         id="calculator",
         kind="tool",
-        version=1,
         description="Math",
         example_usage="Calculate",
         dependencies=["math", "math==3.12.0"],

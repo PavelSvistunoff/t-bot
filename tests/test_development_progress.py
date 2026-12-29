@@ -20,7 +20,6 @@ async def test_parallel_builds_report_each_stage_only_to_origin_chat(
         manifest = Manifest(
             id=fields["id"]["const"],
             kind="tool",
-            version=1,
             description="Example",
             example_usage="Use example",
         )
@@ -66,7 +65,7 @@ async def test_parallel_builds_report_each_stage_only_to_origin_chat(
             "Активація",
         ]:
             assert label in joined
-        assert "/build " in joined and "Активовано версію 1" in messages[-1]
+        assert "/build " in joined and f"Активовано {extension_id}." in messages[-1]
         assert "PRIVATE_SOURCE" not in joined and "PRIVATE_REQUEST" not in joined
 
 

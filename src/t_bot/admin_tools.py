@@ -44,6 +44,7 @@ class AdminTools:
             self.restart_bot,
             self.set_model,
             self.create_extension,
+            self.update_extension,
             self.manage_extension,
         ]
 
@@ -120,12 +121,53 @@ class AdminTools:
         permissions: for new Python tools, supply only necessary permissions ("workspace",
         "network"). [] disables both persistent workspace and network; omit if not specified.
         Do not grant permissions the user explicitly prohibits.
-        Existing ID creates a new version; failed validation leaves the previous version active.
+        For existing extensions prefer update_extension with the exact installed ID.
         Set continue_task only when the user asked to perform the original task now,
         not when the user asked only to create or install the extension.
         """
-        invocation = self.authorize_tool()
+        return await self._build(
+            request,
+            extension_id,
+            kind=kind,
+            parent=parent,
+            model=model,
+            dependencies=dependencies,
+            input_from=input_from,
+            permissions=permissions,
+            continue_task=continue_task,
+        )
 
+    async def update_extension(
+        self,
+        extension_id: str,
+        request: str,
+        mode: str = "extend",
+        dependencies: list[str] | None = None,
+    ) -> dict:
+        """Update an active extension in place after specification approval, QA and review.
+
+        Use the exact ID from list_resources("extensions"). Describe the requested changes.
+        Use extend for additions or fixes that must pass existing tests. Use rewrite for an
+        explicitly requested redesign that can replace old behavior. Omit dependencies to
+        keep installed pins, or supply the complete replacement list. Permissions are retained.
+        """
+        return await self._build(request, extension_id, update_mode=mode, dependencies=dependencies)
+
+    async def _build(
+        self,
+        request: str,
+        extension_id: str,
+        *,
+        kind: str | None = None,
+        parent: str = "root",
+        model: str = "",
+        dependencies: list[str] | None = None,
+        input_from: str = "",
+        permissions: list[str] | None = None,
+        continue_task: bool = False,
+        update_mode: str = "",
+    ) -> dict:
+        invocation = self.authorize_tool()
         approvals = self.approvals
 
         async def review_spec(spec: dict) -> dict:
@@ -168,6 +210,7 @@ class AdminTools:
                 progress=notify_progress,
                 review_spec=review_spec if approvals else None,
                 permission_request=invocation.original_text,
+                update_mode=update_mode,
             )
             result.pop("source", None)
             if continue_task:
@@ -188,9 +231,8 @@ class AdminTools:
         self,
         extension_id: str,
         action: str,
-        version: int = 0,
     ) -> dict:
-        """Manage an extension: enable/rollback require version; disable/delete do not.
+        """Manage an extension: enable, disable or delete by ID.
 
         Disable active children before disabling their parent. Changes apply next message.
         """
@@ -201,7 +243,6 @@ class AdminTools:
                     extension_id,
                     action,
                     invocation.user_id,
-                    version or None,
                 )
             }
         except BotError as exc:

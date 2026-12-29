@@ -134,7 +134,7 @@ class BuildReports:
             raise BotError("Доступ до конвеєра заборонено.")
         return report
 
-    async def recover(self, active_extensions: dict[tuple[str, int], str] | None = None) -> None:
+    async def recover(self, active_extensions: dict[tuple[str, str], str] | None = None) -> None:
         if not await asyncio.to_thread(self.directory.exists):
             return
         for path in await asyncio.to_thread(lambda: list(self.directory.glob("*/report.json"))):
@@ -148,12 +148,11 @@ class BuildReports:
                 manifest = candidate.get("manifest") if isinstance(candidate, dict) else None
                 source = candidate.get("source") if isinstance(candidate, dict) else None
                 if isinstance(manifest, dict) and isinstance(source, str):
-                    name, version = manifest.get("id"), manifest.get("version")
-                    if isinstance(name, str) and type(version) is int:
-                        key = (name, version)
+                    key = manifest.get("id")
+                    if isinstance(key, str):
                         digest = hashlib.sha256(source.encode()).hexdigest()
-                        if (active_extensions or {}).get(key) == digest:
-                            report.update(status="active", stage="completed", version=version)
+                        if (active_extensions or {}).get((key, report["id"])) == digest:
+                            report.update(status="active", stage="completed")
                             await self.save(report)
                             continue
                 report.update(

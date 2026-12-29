@@ -1,7 +1,6 @@
 {
   "id": "word_count",
   "kind": "tool",
-  "version": 1,
   "description": "Підраховує слова в тексті",
   "entrypoint": "invoke",
   "model": "gemma4:12b",

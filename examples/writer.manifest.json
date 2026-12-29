@@ -1,7 +1,6 @@
 {
   "id": "writer",
   "kind": "agent",
-  "version": 1,
   "description": "Письменник",
   "entrypoint": "build_agent",
   "model": "gemma4:12b",

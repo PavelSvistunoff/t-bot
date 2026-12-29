@@ -58,7 +58,6 @@ def candidate():
     manifest = Manifest(
         id="calc_repair",
         kind="tool",
-        version=1,
         description="Calculator",
         example_usage="Calculate",
         input_schema={

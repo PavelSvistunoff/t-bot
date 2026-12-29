@@ -224,7 +224,6 @@ async def test_approved_dependency_installs_into_isolated_environment(
     manifest = Manifest(
         id="dependency_probe",
         kind="tool",
-        version=1,
         description="Check approved dependency",
         dependencies=["six==1.17.0"],
         example_usage="Check that six is installed",

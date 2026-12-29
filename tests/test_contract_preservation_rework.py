@@ -70,7 +70,7 @@ def test_conflicting_formal_schemas_do_not_silently_overwrite():
 
 async def test_generation_and_pm_keep_declared_fields_without_recopying():
     base = Manifest(
-        id="normalizer", kind="tool", version=1, description="Normalize", example_usage="Normalize"
+        id="normalizer", kind="tool", description="Normalize", example_usage="Normalize"
     )
     contract = GenerationContract.prepare(
         base, None, fixed_permissions=False, fixed_dependencies=False

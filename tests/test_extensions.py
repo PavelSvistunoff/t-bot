@@ -14,10 +14,9 @@ SOURCE = '''def invoke(payload: dict) -> dict:
 '''
 
 
-def manifest(version=1, **kwargs):
+def manifest(**kwargs):
     return Manifest(
         id="word_count",
-        version=version,
         kind="tool",
         description="Count words",
         input_schema={
@@ -32,23 +31,25 @@ def manifest(version=1, **kwargs):
     )
 
 
-async def test_install_invoke_failed_update_and_rollback(components):
+async def test_install_invoke_failed_update_and_replacement(components):
     runtime, extensions, _, _ = components
     record = await extensions.install(manifest(), SOURCE, 1)
     assert await extensions.invoke(record, {"text": "one two three"}, 1) == {"count": 3}
     with pytest.raises(BotError):
-        await extensions.install(manifest(2), "def broken(:", 1)
-    assert extensions.get("word_count").manifest.version == 1
-    await extensions.install(manifest(2), SOURCE.replace('"count":', '"words":'), 1)
-    assert extensions.get("word_count").manifest.version == 2
-    await extensions.manage("word_count", "rollback", 1, 1)
-    assert extensions.get("word_count").manifest.version == 1
+        await extensions.install(manifest(), "def broken(:", 1)
+    assert (extensions.directory(manifest()) / "extension.py").read_text() == SOURCE
+    await extensions.install(manifest(), SOURCE.replace('"count":', '"words":'), 1)
+    assert len(extensions.records(active_only=False)) == 1
+    assert extensions.directory(manifest()) == extensions.settings.extensions_dir / "word_count"
+    assert "words" in (extensions.directory(manifest()) / "extension.py").read_text()
+    with pytest.raises(BotError):
+        await extensions.manage("word_count", "rollback", 1)
     assert "word_count" in [
         tool.name for tool in runtime.build_agent().tools if hasattr(tool, "name")
     ]
     await extensions.manage("word_count", "disable", 1)
     assert extensions.records() == []
-    await extensions.manage("word_count", "enable", 1, 2)
+    await extensions.manage("word_count", "enable", 1)
     await extensions.manage("word_count", "delete", 1)
     assert extensions.records(active_only=False) == []
 
@@ -63,7 +64,6 @@ async def test_adk_agent_factory_and_graph(components, monkeypatch):
     parent = Manifest(
         id="writer",
         kind="agent",
-        version=1,
         entrypoint="build_agent",
         description="Writer",
         example_usage="Write text",
@@ -76,10 +76,10 @@ async def test_adk_agent_factory_and_graph(components, monkeypatch):
     assert any(getattr(tool, "name", "") == "editor" for tool in writer.tools)
     with pytest.raises(BotError):
         await extensions.manage("writer", "disable", 1)
-    cyclic = parent.model_copy(update={"kind": "subagent", "parent": "editor", "version": 2})
+    cyclic = parent.model_copy(update={"kind": "subagent", "parent": "editor"})
     with pytest.raises(BotError):
         await extensions.install(cyclic, AGENT_TEMPLATE.replace("EXTENSION_ID", "writer"), 1)
-    assert extensions.get("writer").manifest.version == 1
+    assert extensions.get("writer").manifest == parent
 
 
 async def test_paths_permissions_and_tampering(components):
@@ -101,17 +101,17 @@ async def test_unapproved_dependency_denied(components, settings):
         await sandbox.provision(["requests==2.34.2"])
 
 
-async def test_output_contract_rejects_bad_version_without_replacing_active(components):
+async def test_output_contract_rejects_update_without_replacing_active(components):
     _, extensions, _, _ = components
     await extensions.install(manifest(), SOURCE, 1)
-    next_manifest = manifest(2).model_copy(
+    next_manifest = manifest().model_copy(
         update={
             "output_schema": {"type": "object", "required": ["missing_field"]},
         }
     )
     with pytest.raises(BotError):
         await extensions.install(next_manifest, SOURCE, 1)
-    assert extensions.get("word_count").manifest.version == 1
+    assert (extensions.directory(manifest()) / "extension.py").read_text() == SOURCE
 
 
 def test_remote_json_schema_references_are_forbidden():
@@ -163,9 +163,7 @@ def test_validation_copies_only_named_workspace_inputs(components, settings, tmp
     assert (settings.filesystem_root / "input.txt").read_text() == "fixture"
 
 
-async def test_install_failed_audit_rolls_back_registry_and_releases_version(
-    components, store, monkeypatch
-):
+async def test_install_failed_audit_restores_files_and_registry(components, store, monkeypatch):
     _, extensions, _, _ = components
     previous = await extensions.install(manifest(), SOURCE, 1)
 
@@ -175,12 +173,11 @@ async def test_install_failed_audit_rolls_back_registry_and_releases_version(
     with monkeypatch.context() as failure:
         failure.setattr(store, "audit", unavailable)
         with pytest.raises(sqlite3.OperationalError, match="temporary store failure"):
-            await extensions.install(manifest(2), SOURCE, 1)
+            await extensions.install(manifest(), SOURCE, 1)
 
     assert extensions.get("word_count") == previous
-    assert not extensions.directory(manifest(2)).exists()
-    assert extensions.next_version("word_count") == 2
-    replacement = await extensions.install(manifest(2), SOURCE, 1)
+    assert (extensions.directory(manifest()) / "extension.py").read_text() == SOURCE
+    replacement = await extensions.install(manifest(), SOURCE, 1)
     assert extensions.get("word_count") == replacement
 
 

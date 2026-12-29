@@ -14,7 +14,6 @@ def tool_manifest(**kwargs):
     return Manifest(
         id="probe_tool",
         kind="tool",
-        version=1,
         description="Test tool",
         example_usage="Run the probe",
         **kwargs,

@@ -5,7 +5,7 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
-from t_bot.tool_names import BASIC_TOOL_DESCRIPTIONS
+from t_bot.tool_names import BASIC_TOOL_DESCRIPTIONS, BUILD_TOOLS
 
 
 def is_standard_dependency(value: str) -> bool:
@@ -31,7 +31,6 @@ class Manifest(BaseModel):
 
     id: str = Field(pattern=r"^[a-z][a-z0-9_]{0,47}$")
     kind: Literal["tool", "agent", "subagent"]
-    version: int = Field(ge=1)
     description: str = Field(min_length=1, max_length=2000)
     entrypoint: str = "invoke"
     model: str = "gemma4:12b"
@@ -90,7 +89,7 @@ class Manifest(BaseModel):
         if self.id in BASIC_TOOL_DESCRIPTIONS or self.id in {
             "root",
             "restart_bot",
-            "create_extension",
+            *BUILD_TOOLS,
             "manage_extension",
             "list_resources",
             "set_model",

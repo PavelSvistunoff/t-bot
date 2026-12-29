@@ -58,7 +58,6 @@ async def test_help_tool_authorizes_and_matches_dynamic_telegram_guide(
             Manifest(
                 id="translator",
                 kind="agent",
-                version=1,
                 description="Перекладач",
                 example_usage="Попроси translator перекласти текст українською.",
             )

@@ -65,7 +65,7 @@ async def test_empty_model_reply_reports_actual_tool_outcome_without_retry(
     monkeypatch.setattr("t_bot.runtime.Runner", FakeRunner)
     if success:
         result = await runtime.run(1, 5, 1, "Make plot")
-        assert "Створено plotter v1" in result
+        assert "Створено plotter" in result
     else:
         with pytest.raises(BotError) as exc:
             await runtime.run(1, 5, 1, "Make plot")
@@ -91,7 +91,7 @@ async def test_recovered_tool_failure_does_not_fail_successful_empty_reply():
         )
     )
     result = progress.missing_answer()
-    assert "Створено plotter v2" in result
+    assert "Створено plotter" in result
 
 
 async def test_no_content_without_tool_outcomes_is_an_explicit_error():
@@ -127,7 +127,7 @@ async def test_team_result_is_reported_without_model_summary(components, monkeyp
 
     monkeypatch.setattr("t_bot.runtime.Runner", FakeRunner)
     result = await runtime.run(1, 5, 1, "Create plotter")
-    assert "Створено plotter v1" in result and "QA: 3" in result
+    assert "Створено plotter" in result and "QA: 3" in result
     assert "/build " in result and "MODEL_RETURNED_NO_CONTENT" not in result
     assert len(calls) == 1
 

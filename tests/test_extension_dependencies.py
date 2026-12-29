@@ -18,7 +18,7 @@ async def test_explicit_dependencies_survive_generation_and_are_importable(
 ):
     runtime, extensions, _, _ = components
     manifest = Manifest(
-        id="pillow_chart", kind="tool", version=1, description="Chart", example_usage="Draw chart"
+        id="pillow_chart", kind="tool", description="Chart", example_usage="Draw chart"
     ).model_dump()
     if generated_dependencies is None:
         manifest.pop("dependencies")
@@ -100,7 +100,6 @@ async def test_omitted_dependencies_allow_generation_but_empty_list_is_authorita
     manifest = Manifest(
         id="generated",
         kind="tool",
-        version=1,
         description="Test",
         example_usage="Test",
         dependencies=["six==1.17.0"],

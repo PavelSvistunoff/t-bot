@@ -18,7 +18,13 @@ if TYPE_CHECKING:
 
 class ExtensionRegistry(Protocol):
     async def install(
-        self, manifest: Manifest, source: str, user_id: int, *, tests: str = ""
+        self,
+        manifest: Manifest,
+        source: str,
+        user_id: int,
+        *,
+        tests: str = "",
+        build_id: str | None = None,
     ) -> ExtensionRecord: ...
 
     def records(self) -> list[ExtensionRecord]: ...
@@ -41,7 +47,7 @@ class BuildActivation:
         try:
             record = await reporter.wait(
                 self.registry.install(
-                    candidate, generated["source"], user_id, tests=build["tests"]
+                    candidate, generated["source"], user_id, tests=build["tests"], build_id=build_id
                 ),
                 DevelopmentEvent("activation", "running", build_id),
             )
@@ -51,8 +57,8 @@ class BuildActivation:
                 (
                     item
                     for item in self.registry.records()
-                    if item.manifest.id == candidate.id
-                    and item.manifest.version == candidate.version
+                    if item.build_id == build_id
+                    and item.manifest == candidate
                     and item.digest == digest
                 ),
                 None,
@@ -80,11 +86,10 @@ class BuildActivation:
         report.update(
             status="active",
             stage="completed",
-            version=record.manifest.version,
             candidate={**generated, "manifest": record.manifest.model_dump()},
         )
         saved = await self.history.save_activation(report)
-        detail = f"Активовано версію {record.manifest.version}."
+        detail = f"Активовано {record.manifest.id}."
         if not saved:
             detail += " Збереження звіту очікує повторної спроби."
         reporter.emit(DevelopmentEvent("activation", "completed", build_id, detail=detail))

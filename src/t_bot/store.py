@@ -54,9 +54,10 @@ class Store:
                 id INTEGER PRIMARY KEY, created REAL NOT NULL, user_id INTEGER NOT NULL,
                 action TEXT NOT NULL, details TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS extensions(
-                id TEXT NOT NULL, version INTEGER NOT NULL, manifest TEXT NOT NULL,
-                active INTEGER NOT NULL DEFAULT 0, deleted INTEGER NOT NULL DEFAULT 0,
-                PRIMARY KEY(id, version));
+                id TEXT PRIMARY KEY, manifest TEXT NOT NULL,
+                active INTEGER NOT NULL DEFAULT 0, deleted INTEGER NOT NULL DEFAULT 0);
+            CREATE TABLE IF NOT EXISTS extension_edits(
+                id TEXT PRIMARY KEY, source BLOB, manifest BLOB, tests BLOB);
             CREATE UNIQUE INDEX IF NOT EXISTS one_active_extension
                 ON extensions(id) WHERE active=1;
         """)

@@ -83,7 +83,7 @@ async def test_report_recovery_checks_source_and_owner(settings, source, expecte
         }
     )
     history = BuildReports(settings)
-    await history.recover({("sample", 1): hashlib.sha256(b"original").hexdigest()})
+    await history.recover({("sample", build_id): hashlib.sha256(b"original").hexdigest()})
     assert history.report(build_id, 1)["status"] == expected
     assert history.reports(2) == []
     with pytest.raises(BotError, match="Доступ"):

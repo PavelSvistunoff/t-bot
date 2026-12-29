@@ -33,9 +33,7 @@ async def test_activation_report_write_failure_does_not_hide_installed_version(
     settings, monkeypatch
 ):
     history = BuildReports(settings)
-    manifest = Manifest(
-        id="example", kind="tool", version=1, description="test", example_usage="test"
-    )
+    manifest = Manifest(id="example", kind="tool", description="test", example_usage="test")
     source = "# synthetic test"
     build = {
         "team_run_id": "a" * 32,
@@ -202,7 +200,7 @@ def test_factual_summary_preserves_report_pending_warning():
         )
     )
     result = turn.render()
-    assert "Створено example v1" in result and "звіт очікує" in result
+    assert "Створено example" in result and "звіт очікує" in result
 
 
 async def test_cancelled_activation_report_write_leaves_confirmed_state_visible(
@@ -210,9 +208,7 @@ async def test_cancelled_activation_report_write_leaves_confirmed_state_visible(
 ):
     history = BuildReports(settings)
     build_id = "b" * 32
-    manifest = Manifest(
-        id="example", kind="tool", version=1, description="test", example_usage="test"
-    )
+    manifest = Manifest(id="example", kind="tool", description="test", example_usage="test")
     source = "# synthetic test"
     candidate = {"source": source, "manifest": manifest.model_dump()}
     await history.save(

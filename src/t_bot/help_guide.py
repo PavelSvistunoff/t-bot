@@ -24,10 +24,12 @@ COMMAND_GUIDE = """Команди Telegram (надсилайте окремим 
 Приклад: /model gemma4:12b. Зміна діє з наступного повідомлення.
 /agents — активні агенти та субагенти, їхні ID і батьківські агенти.
 /tools — базові інструменти та активні інструменти-розширення.
-/extensions — усі збережені версії розширень та стан активації.
-/source ID [VERSION] — Python-код і маніфест розширення.
-/extension enable|disable|delete|rollback ID [VERSION] — керування розширенням.
-Приклади: /extension disable word_counter; /extension rollback word_counter 1.
+/extensions — усі збережені розширення та стан активації.
+/source ID — Python-код і маніфест розширення.
+/extend ID ОПИС_ЗМІН — доробити розширення з перевіркою чинних тестів.
+/rewrite ID ОПИС_ЗМІН — переробити розширення за новим ТЗ.
+/extension enable|disable|delete ID — керування розширенням.
+Приклади: /extension disable word_counter; /extension enable word_counter.
 /cancel TASK_ID — скасувати власну задачу; ID дивіться в /status.
 /new — нова сесія в поточному чаті; спершу завершіть або скасуйте задачі.
 /restart — керовано перезапустити бота зі збереженням стану.
@@ -87,13 +89,15 @@ def render_help(manifests: Iterable[Manifest] = ()) -> str:
         "передавайте його char_frequency інструменту малювання.\n"
         "Приклад: «Створи інструмент word_counter для підрахунку слів у тексті».\n"
         "Для агента вкажіть роль, модель зі /models і, для субагента, батьківський ID.\n"
-        "manage_extension — активувати, вимкнути, видалити або відкотити розширення.\n"
+        "update_extension — доробити (extend) або переробити (rewrite) наявне розширення.\n"
+        "Наприклад, «Додай до word_counter підрахунок символів».\n"
+        "manage_extension — активувати, вимкнути або видалити розширення.\n"
         "Нові розширення підключаються з наступного повідомлення. "
         "Файлові шляхи відносні до FILESYSTEM_ROOT. "
         "Інструменти змінюють дані лише в межах налаштованих дозволів.",
     ]
     extensions = [
-        f"{manifest.id} v{manifest.version} ({manifest.kind}, parent={manifest.parent}) — "
+        f"{manifest.id} ({manifest.kind}, parent={manifest.parent}) — "
         f"{manifest.description}\nЯк користуватися: {manifest.example_usage}"
         for manifest in manifests
     ]

@@ -26,7 +26,7 @@ from t_bot.store import Store, is_sqlite_locked
 from t_bot.telegram_connection import connection_error
 from t_bot.telegram_outbox import TelegramOutbox
 from t_bot.telegram_outbox import chunks as chunks
-from t_bot.tool_names import BASIC_TOOL_DESCRIPTIONS
+from t_bot.tool_names import BASIC_TOOL_DESCRIPTIONS, UPDATE_COMMANDS
 
 logger = logging.getLogger(__name__)
 
@@ -346,7 +346,10 @@ class TelegramAdapter:
         try:
             self.settings.authorize(user_id)
             shortcut = _shortcut_command(text)
-            if shortcut is None and not command_text.startswith("/"):
+            command = _first_word(command_text).partition("@")[0].casefold()
+            if shortcut is None and (
+                not command_text.startswith("/") or command in UPDATE_COMMANDS
+            ):
                 await self.store.retry_write(
                     lambda: self.jobs.submit(update_id, user_id, chat_id, text)
                 )
@@ -459,21 +462,19 @@ class TelegramAdapter:
         return summary
 
     def _read_extension_source(self, args: list[str]) -> str:
-        if len(args) not in {1, 2}:
-            raise BotError("/source ID [VERSION]")
+        if len(args) != 1:
+            raise BotError("/source ID")
         extension_id = args[0]
-        version = int(args[1]) if len(args) == 2 else None
-        record = self.extensions.get(extension_id, version)
+        record = self.extensions.get(extension_id, include_disabled=True)
         directory = self.extensions.directory(record.manifest)
         source = self.extensions.verified_source(record, directory).decode("utf-8")
         return record.manifest.model_dump_json(indent=2) + "\n\n" + source
 
     async def _manage_extension(self, args: list[str], user_id: int) -> str:
-        if len(args) not in {2, 3}:
-            raise BotError("/extension enable|disable|delete|rollback ID [VERSION]")
+        if len(args) != 2:
+            raise BotError("/extension enable|disable|delete ID")
         action, extension_id = args[:2]
-        version = int(args[2]) if len(args) == 3 else None
-        return await self.extensions.manage(extension_id, action, user_id, version)
+        return await self.extensions.manage(extension_id, action, user_id)
 
     async def _model_command(self, args: list[str], user_id: int) -> str:
         if not args:
@@ -493,7 +494,7 @@ class TelegramAdapter:
             records = [record for record in records if record.manifest.kind != "tool"]
         listing = (
             "\n".join(
-                f"{record.manifest.id} v{record.manifest.version} "
+                f"{record.manifest.id} "
                 f"[{'active' if record.active else 'inactive'}] ({record.manifest.kind}, "
                 f"parent={record.manifest.parent}): {record.manifest.description}"
                 for record in records

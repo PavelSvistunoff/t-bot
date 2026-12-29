@@ -32,7 +32,8 @@ from t_bot.extensions import ExtensionRecord, Extensions
 from t_bot.help_guide import render_help
 from t_bot.ollama import Ollama
 from t_bot.store import Store
-from t_bot.task_progress import TurnResponse
+from t_bot.task_progress import TaskProgress, TurnResponse
+from t_bot.tool_names import BUILD_TOOLS, UPDATE_COMMANDS
 
 logger = logging.getLogger(__name__)
 APP_NAME = "t_bot"
@@ -52,6 +53,10 @@ ROOT_AGENT_INSTRUCTION = (
     "Використовуй інструменти для фактичних дій; не вигадуй їх виконання. "
     "Можеш перезапускати себе через restart_bot, створювати Python-інструменти, "
     "ADK-агентів і субагентів через create_extension та керувати ними. "
+    "Для доробки, ремонту або переробки спершу знайди точний ID через "
+    "list_resources(resource='extensions') та виклич update_extension з цим ID. "
+    "Для доповнення або виправлення вибирай extend, для явно запитаної заміни "
+    "поведінки — rewrite. Якщо ID неоднозначний, уточни його. Не створюй копію. "
     "У create_extension передай мету користувача без вигаданих вимог до API чи інструментів. "
     "Перед вибором моделі перевір list_resources. Для нового розширення поясни "
     "результат перевірки, ID, можливості й приклад використання. Розширення "
@@ -167,6 +172,7 @@ class AgentRuntime:
         self.restart_bot = self.admin.restart_bot
         self.set_model = self.admin.set_model
         self.create_extension = self.admin.create_extension
+        self.update_extension = self.admin.update_extension
         self.manage_extension = self.admin.manage_extension
         self.file_sender: Callable[[int, int, str, bytes], Awaitable[dict]] | None = None
         self.screenshot_sender: Callable[[int, int], Awaitable[dict]] | None = None
@@ -248,7 +254,7 @@ class AgentRuntime:
         tool_context: ToolContext,
     ) -> dict | None:
         invocation = self.authorize_tool()
-        if tool.name == "create_extension":
+        if tool.name in BUILD_TOOLS:
             invocation.build_calls += 1
         elif tool.name not in READ_ONLY_TOOLS:
             invocation.prior_action = True
@@ -273,7 +279,7 @@ class AgentRuntime:
     async def after_tool(
         self, tool: BaseTool, args: dict, tool_context: ToolContext, tool_response: dict
     ) -> dict | None:
-        if tool.name == "create_extension" and tool_response.get("team_run_id"):
+        if tool.name in BUILD_TOOLS and tool_response.get("team_run_id"):
             tool_context.actions.skip_summarization = True
         return None
 
@@ -378,24 +384,25 @@ class AgentRuntime:
             return summary + "\nАвтопродовження доступне лише явному оператору у приватному чаті."
         if invocation.prior_action or invocation.build_calls != 1:
             return summary + "\nНе продовжив автоматично: попередні дії могли вже змінити стан."
-        return summary + "\n" + await self._invoke_continuation(result["manifest"], session_id)
+        return (
+            summary
+            + "\n"
+            + await self._invoke_continuation(result["manifest"], session_id, result["team_run_id"])
+        )
 
-    async def _invoke_continuation(self, manifest: dict, session_id: str) -> str:
+    async def _invoke_continuation(self, manifest: dict, session_id: str, build_id: str) -> str:
         invocation = self.authorize_tool()
         try:
             record = self.extensions.get(manifest["id"])
         except BotError:
-            return "Нову версію вже вимкнено; її не викликав."
-        if record.manifest.version != manifest["version"]:
-            return "Активна версія змінилась; її не викликав."
+            return "Розширення вже вимкнено; її не викликав."
+        if record.build_id != build_id or record.manifest.model_dump() != manifest:
+            return "Розширення змінилося; її не викликав."
 
         def verify() -> None:
             current = self.extensions.get(record.manifest.id)
-            if (
-                current.manifest.version != record.manifest.version
-                or current.digest != record.digest
-            ):
-                raise BotError("Активна версія змінилась; її не викликав.")
+            if current != record:
+                raise BotError("Розширення змінилося; її не викликав.")
 
         target = ContinuationTool(self._child_tool(record, {}, continuation=True), verify)
         agent = LlmAgent(
@@ -435,6 +442,17 @@ class AgentRuntime:
         try:
             async with asyncio.timeout(self.settings.task_timeout_seconds) as deadline:
                 current_invocation.get().deadline = deadline
+                parts = text.split(maxsplit=2)
+                command = parts[0].partition("@")[0].casefold() if parts else ""
+                if mode := UPDATE_COMMANDS.get(command):
+                    if len(parts) != 3:
+                        raise BotError(f"{command} ID ОПИС_ЗМІН")
+                    _, extension_id, request = parts
+                    await self.store.audit_async(user_id, "tool", "root:update_extension")
+                    result = await self.admin.update_extension(extension_id, request, mode)
+                    if not result.get("team_run_id"):
+                        raise BotError(result.get("error") or "Не вдалося оновити розширення.")
+                    return TaskProgress(team_result=result).team_summary()
                 model = self.store.get("model:root", self.settings.default_model)
                 await self.ollama.require_model(model)
                 session_id = await self._ensure_chat_session(user_id, chat_id)

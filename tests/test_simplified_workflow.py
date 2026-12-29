@@ -29,7 +29,6 @@ def artifact():
         "manifest": Manifest(
             id="simple_double",
             kind="tool",
-            version=1,
             description="Double an integer",
             example_usage="Double 3",
             example={"number": 3},

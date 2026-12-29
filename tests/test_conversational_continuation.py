@@ -119,8 +119,8 @@ async def test_original_task_continues_only_through_new_verified_tool(
     monkeypatch.setattr(runtime, "model", lambda _name: model)
     response = await runtime.run(1, -1 if case == "group" else 1, 101, "Збільш число удвічі: 7")
 
-    assert "Створено doubler v1" in response
-    assert extensions.get("doubler").manifest.version == 1
+    assert "Створено doubler" in response
+    assert extensions.get("doubler").active
     assert len(extensions.records(active_only=False)) == 1
     if case == "finish":
         if not native:

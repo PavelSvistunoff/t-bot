@@ -81,7 +81,6 @@ def manifest():
     return Manifest(
         id="random_cat",
         kind="tool",
-        version=1,
         description="Procedural cat",
         example_usage="Draw cat",
         dependencies=["pillow==13.0.0"],
